@@ -25,6 +25,7 @@ dependencies = [
     "copick",
     "pandas",
     "mrcfile",
+    "starfile",
     "click",
     "rich-click",
     "copick-utils",
