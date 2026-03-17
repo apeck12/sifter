@@ -18,12 +18,7 @@ def load_mrc(filename: str) -> np.ndarray:
         return mrc.data.copy()
 
 
-def save_mrc(
-    filename: str,
-    data: np.ndarray,
-    overwrite: bool = True,
-    apix: float = None,
-):
+def save_mrc(filename: str, data: np.ndarray, overwrite: bool = True, apix: float = None):
     """
     Save a numpy array to mrc format.
 
@@ -42,10 +37,7 @@ def save_mrc(
             mrc.voxel_size = apix
 
 
-def get_voxel_size(
-    filename: str,
-    isotropic: bool = True,
-) -> float:
+def get_voxel_size(filename: str, isotropic: bool = True) -> float:
     """
     Extract voxel size from mrc file.
 
@@ -62,3 +54,18 @@ def get_voxel_size(
     if isotropic:
         return apix[0]
     return apix
+
+
+def get_dimensions(filename: str) -> tuple:
+    """
+    Extract image dimensions from mrc header.
+
+    Parameters
+    ----------
+    filename: str, path to mrc file
+
+    Returns
+    -------
+    image dimensions
+    """
+    return mrcfile.mmap(filename).data.shape

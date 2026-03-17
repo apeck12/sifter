@@ -1,6 +1,12 @@
+import os
 import starfile
 import numpy as np
 import pandas as pd
+from sifter.dataio.mrc import (
+    load_mrc,
+    get_voxel_size,
+    get_dimensions,
+)
 
 
 def convert_from_relion5(
@@ -50,3 +56,52 @@ def convert_from_relion5(
     df_convert['rlnTomoParticleName'] = df_input['rlnTomoParticleName']
     
     return df_convert
+
+
+def make_stack_starfile(
+    in_stack: str,
+    out_star: str,
+    angpix_tiltseries: float,
+    ctf_corrected: bool = True,
+    eulers: np.ndarray = None,
+) -> None:
+    """
+    Generate a Relion starfile for the input particle stack.
+
+    Parameters
+    ----------
+    in_stack: input particle stack in .mrcs format
+    out_star: output star file
+    angpix_tiltseries: tilt-series pixel size
+    ctf_corrected: CTF has already been corrected
+    eulers: array of Euler angles in Relion-convention
+    """
+    fname = os.path.basename(in_stack)
+    angpix_tomo = get_voxel_size(in_stack)
+    n_particles, extract_dim, extract_dim_y = get_dimensions(in_stack)
+    assert extract_dim == extract_dim_y
+
+    grp_optics = {
+        'rlnVoltage': [300.0],
+        'rlnSphericalAberration': [2.7],
+        'rlnAmplitudeContrast': [0.1],
+        'rlnTomoTiltSeriesPixelSize': [angpix_tiltseries],
+        'rlnOpticsGroup': [1],
+        'rlnOpticsGroupName': ['optics1'],
+        'rlnCtfDataAreCtfPremultiplied': [1 if ctf_corrected else 0],
+        'rlnImageDimensionality': [2],
+        'rlnImagePixelSize': [angpix_tomo],
+        'rlnImageSize': [extract_dim],
+    }
+
+    grp_particles = {
+        'rlnImageName': [f"{num}@{fname}" for num in range(n_particles)],
+        'rlnOpticsGroup': n_particles * [1],
+        'rlnGroupNumber': n_particles * [1],
+    }
+    if eulers is not None:
+        for i,key in enumerate(['rlnAngleRot', 'rlnAngleTilt', 'rlnAnglePsi']):
+            grp_particles[key] = eulers[:,i]
+
+    dstack = {'optics': pd.DataFrame.from_dict(grp_optics), 'particles': pd.DataFrame.from_dict(grp_particles)}
+    starfile.write(dstack, out_star)
