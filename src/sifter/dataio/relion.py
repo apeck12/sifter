@@ -15,6 +15,7 @@ def convert_from_relion5(
     apply_refined_shifts:bool=True, 
     include_max_prob:bool=False,
     include_nsig_samples:bool=False,
+    include_particle_name:bool=True,
 )-> pd.DataFrame:
     """
     Convert coordinates from Relion5 to copick conventions, pulling
@@ -27,6 +28,7 @@ def convert_from_relion5(
     apply_refined_shifts: whether to apply Relion's refined shifts
     include_max_prob: if True, retain rlnMaxValueProbDistribution column
     include_nsig_samples: if True, retain rlnNrOfSignificantSamples column
+    include_particle_name: if True, retain rlnTomoParticleName column
 
     Returns
     -------
@@ -53,7 +55,8 @@ def convert_from_relion5(
         df_convert['rlnMaxValueProbDistribution'] = df_input['rlnMaxValueProbDistribution']
     if include_nsig_samples:
         df_convert['rlnNrOfSignificantSamples'] = df_input['rlnNrOfSignificantSamples']
-    df_convert['rlnTomoParticleName'] = df_input['rlnTomoParticleName']
+    if include_particle_name:
+        df_convert['rlnTomoParticleName'] = df_input['rlnTomoParticleName']
     
     return df_convert
 
