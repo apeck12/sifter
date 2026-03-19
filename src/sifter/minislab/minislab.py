@@ -214,7 +214,7 @@ class Minislab:
             end_key = np.min([np.prod(gshape) * (nm + 1), max(key_list_all) + 1])
             key_list = list(np.arange(nm * np.prod(gshape), end_key).astype(int))
             gallery = self.make_one_gallery(gshape, key_list)
-            sifter.dataio.save_mrc(os.path.join(out_dir, f"particles_{nm:03d}.mrc"), gallery, apix=apix)
+            sifter.dataio.mrc.save_mrc(os.path.join(out_dir, f"particles_{nm:03d}.mrc"), gallery, apix=apix)
 
         self.make_gallery_bookkeeper(out_dir)
 
@@ -273,7 +273,7 @@ class Minislab:
         os.makedirs(out_dir, exist_ok=True)
         stack = np.array([self.minislabs[i] for i in self.minislabs])
         stack *= contrast
-        sifter.dataio.save_mrc(os.path.join(out_dir, "particles.mrcs"), stack, apix=apix)
+        sifter.dataio.mrc.save_mrc(os.path.join(out_dir, "particles.mrcs"), stack, apix=apix)
 
         # generate bookkeeping file
         df = pd.DataFrame(
