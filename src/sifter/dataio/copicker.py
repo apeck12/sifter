@@ -1,8 +1,9 @@
 import numpy as np
 import pandas as pd
+from scipy.spatial.transform import Rotation
 import copick
 from copick.ops.get import get_picks
-from scipy.spatial.transform import Rotation
+from copick.models import CopickLocation, CopickPoint
 
 
 def convert_copick_entry(
@@ -85,7 +86,7 @@ def coords_to_copick(
         for c in run_coords:
             rmatrix = np.eye(4)
             rmatrix[:3,:3] = matrix_transform(Rotation.from_euler(angles=c[3:], seq="ZYZ", degrees=True).inv().as_matrix())
-            pts.append(CopickPoint(location=CopickLocation(x=c[0], y=c[1], z=c[2])))
+            pts.append(CopickPoint(location=CopickLocation(x=c[0], y=c[1], z=c[2]), transformation_=rmatrix.tolist()))
             
         run = root.get_run(run_name)
         if run is None:
