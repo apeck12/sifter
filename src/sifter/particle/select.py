@@ -1,5 +1,8 @@
 import numpy as np
 import pandas as pd
+from scipy.spatial import KDTree, cKDTree
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 
 def select_reliable_particles(
@@ -65,3 +68,84 @@ def omit_edge_particles(
     y_edge = np.min(np.vstack((df.y.values, y * pixel_size - df.y.values)).T, axis=1)
     z_edge = np.min(np.vstack((df.z.values, z * pixel_size - df.z.values)).T, axis=1)
     return df[(x_edge > diameter) & (y_edge > diameter) & (z_edge > diameter)]
+
+
+def get_run_consensus(points1: np.ndarray, points2: np.ndarray, threshold: float) -> np.ndarray:
+    """
+    Get consensus coordinates between two input sets, returning 
+    the average coordinates for consensus picks. 
+
+    Parameters
+    ----------
+    points1: first set of coordinates
+    points2: second set of coordinates
+    threshold: distance threshold to determine matches
+
+    Returns
+    -------
+    avg_coords: consensus picks with mean coordinates
+    """
+    tree1 = KDTree(points1)
+    tree2 = KDTree(points2)
+    raw_matches = tree2.query_ball_tree(tree1, r=threshold)
+
+    avg_coords = []
+    for i,m in enumerate(raw_matches):
+        if len(m) > 0:
+            match2 = points2[i]
+            match1 = points1[m]
+            if match1.shape[0] == 1:
+                match1 = match1[0]
+            matches = np.vstack((match1, match2))
+            avg_coords.append(np.mean(matches, axis=0))                
+    return np.array(avg_coords)
+
+
+def deduplicate_points(points, threshold, return_index=False):
+    """
+    Remove near-duplicate 3D points using a distance threshold, replacing
+    each cluster of points with its centroid prior to deduplication.
+
+    Parameters
+    ----------
+    points: coordinates array of shape (n, 3)
+    threshold: distance below which points are considered duplicates
+
+    Returns
+    -------
+    unique_points: deduplicated coordinates of shape (m, 3) 
+    labels: components label for each input point
+    """
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError("points must have shape (n, 3)")
+
+    n = len(points)
+    if n == 0:
+        if return_index:
+            return points.copy(), np.array([], dtype=int)
+        return points.copy()
+
+    tree = cKDTree(points)
+    pairs = tree.query_pairs(r=threshold, output_type="ndarray")
+
+    if len(pairs) == 0:
+        if return_index:
+            return points.copy(), np.arange(n)
+        return points.copy()
+
+    # Build undirected graph of near-duplicate relations
+    row = np.concatenate([pairs[:, 0], pairs[:, 1]])
+    col = np.concatenate([pairs[:, 1], pairs[:, 0]])
+    data = np.ones(len(row), dtype=np.uint8)
+
+    graph = coo_matrix((data, (row, col)), shape=(n, n))
+    n_components, labels = connected_components(graph, directed=False)
+
+    counts = np.bincount(labels)
+    sums = np.zeros((n_components, 3), dtype=float)
+    np.add.at(sums, labels, points)
+    unique_points = sums / counts[:, None]
+    if return_index:
+        return unique_points, labels
+    return unique_points
