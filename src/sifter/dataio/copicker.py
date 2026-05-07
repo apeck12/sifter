@@ -82,7 +82,7 @@ def coords_to_copick(
     run_names = np.unique(picks.run.values)
     for run_name in run_names:
         pts = []
-        run_coords = picks[picks.run==run_name][['x','y','z','rot','psi','tilt']].values
+        run_coords = picks[picks.run==run_name][['x','y','z','rot','tilt','psi']].values
         for c in run_coords:
             rmatrix = np.eye(4)
             rmatrix[:3,:3] = matrix_transform(Rotation.from_euler(angles=c[3:], seq="ZYZ", degrees=True).inv().as_matrix())
