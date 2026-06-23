@@ -5,7 +5,8 @@ from tqdm import tqdm
 from copick.impl.filesystem import CopickRootFSSpec
 from sifter.minislab.subvolume import render_even
 from sifter.minislab.minislab import Minislab
-import sifter.dataio
+from sifter.dataio.mrc import save_mrc
+from sifter.dataio.relion import make_stack_starfile
 
 
 def normalize_stack(particles: np.ndarray, radius: float = 0.9) -> np.ndarray:
@@ -70,8 +71,8 @@ def generate_stack(picks: pd.DataFrame, config: str, output: str, extract_shape:
     stack = montage.make_stack(output, angpix_tomo)
 
     stack = normalize_stack(stack)
-    sifter.dataio.mrc.save_mrc(os.path.join(output, "particles_relion.mrcs"), -1*stack, apix=angpix_tomo)
-    sifter.dataio.relion.make_stack_starfile(
+    save_mrc(os.path.join(output, "particles_relion.mrcs"), -1*stack, apix=angpix_tomo)
+    make_stack_starfile(
         os.path.join(output, "particles_relion.mrcs"),
         os.path.join(output, "particles_relion.star"),
         angpix_tiltseries=angpix_tiltseries,

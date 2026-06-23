@@ -101,6 +101,38 @@ def get_run_consensus(points1: np.ndarray, points2: np.ndarray, threshold: float
     return np.array(avg_coords)
 
 
+def get_consensus(df1: pd.DataFrame, df2: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    """
+    Retrieve the consensus picks between two sets of picks across all runs.
+    Note that currently the orientation information is dropped.
+    
+    Parameters
+    ----------
+    df1: particle set with coordinates as x,y,z columns
+    df2: particle set with coordinates as x,y,z columns
+    threshold: distance threshold in Angstrom to consider particles a match
+    
+    Returns
+    -------
+    df_intersect: overlapping set of particles
+    """
+    shared_runs = set(df1.run.values) & set(df2.run.values)
+    stacked = np.empty((0,3))
+    run_list = []
+
+    for run in shared_runs:
+        picks1 = df1[df1.run==run][['x','y','z']].values
+        picks2 = df2[df2.run==run][['x','y','z']].values
+        picks_shared = get_run_consensus(picks1, picks2, threshold=threshold)
+        if len(picks_shared) != 0:
+            stacked = np.vstack((stacked, picks_shared))
+            run_list.extend(len(picks_shared) * [run])
+
+    df_intersect = pd.DataFrame(stacked, columns=['x', 'y', 'z'])
+    df_intersect.insert(0, 'run', run_list)
+    return df_intersect
+
+
 def deduplicate_points(points, threshold, return_index=False):
     """
     Remove near-duplicate 3D points using a distance threshold, replacing
