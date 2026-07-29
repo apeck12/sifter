@@ -31,10 +31,12 @@ dependencies = [
     "copick-utils",
     "multiprocess",
     "ipython",
-    "pytest",
     "argparse",
     "typer[all]",
-    "pytest"
+    "pytest",
+    "torch",
+    "gradio",
+    "pillow"
 ]
 
 [project.optional-dependencies]
