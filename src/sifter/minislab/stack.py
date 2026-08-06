@@ -61,7 +61,7 @@ def process_run(root, run_name, extract_shape, coords_pixels, tomo_type, angpix_
     return run_name
 
 
-def generate_stack(picks, config, extract_shape, tomo_type, angpix_tomo, n_workers=8):
+def generate(picks, config, extract_shape, tomo_type, angpix_tomo, n_workers=8):
     """
     Generate a stack of per-particle 2D projections in parallel across runs,
     using a thread pool (all threads share one copick root instance).
@@ -126,3 +126,35 @@ def generate_stack(picks, config, extract_shape, tomo_type, angpix_tomo, n_worke
             f.result()
 
     return stack
+
+
+def normalize(particles: np.ndarray, radius: float = 0.9) -> np.ndarray:
+    """
+    Normalize a stack on a per-particle basis. The central
+    region inside the supplied fractional radius is masked
+    to compute the per-particle mean and standard deviation.
+
+    Parameters
+    ----------
+    particles: np.ndarray
+        particle stack
+    radius: float 
+        boundary for computing standard deviation
+
+    Returns
+    -------
+    particles: np.ndarray
+        normalized particle stack
+    """
+    pshape = particles[0].shape
+    y, x = np.indices(pshape)
+    center = pshape[1] / 2 - 0.5, pshape[0] / 2 - 0.5
+    r = np.sqrt((x - center[0]) ** 2 + (y - center[1]) ** 2)
+    mask = np.broadcast_to(r < np.min(center) * radius, particles.shape).astype(int)
+    particles_masked = np.ma.masked_array(particles, mask=mask)
+
+    mu_background = np.mean(particles_masked, axis=(1,2)).data
+    sigma_background = np.std(particles_masked, axis=(1,2)).data
+    particles -= mu_background[:,np.newaxis,np.newaxis]
+    particles /= sigma_background[:,np.newaxis,np.newaxis]
+    return particles
