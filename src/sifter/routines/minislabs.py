@@ -45,6 +45,8 @@ def generate(ctx, config: str, extract_shape: tuple, particle: str, user_id: str
     # generate particle stack
     root = CopickRootFSSpec.from_file(config)
     particles = convert_copick_entry(root, user_id, session_id, [particle], run_names=run_names)
+    if particles.empty:
+        raise ValueError("No particles found under given particle, user_id, and session_id")       
     tomo_projs = stack.generate(particles, config, extract_shape, tomo_type, voxel_spacing, n_workers=n_workers)
     if invert_contrast:
         tomo_projs *= -1
