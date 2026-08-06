@@ -58,6 +58,27 @@ def generate(ctx, config: str, extract_shape: tuple, particle: str, user_id: str
     save_mrc(out_stack, tomo_projs, apix=voxel_spacing)
     make_particles_starfile(out_stack, tomo_projs.shape, voxel_spacing)
     particles.to_csv(os.path.join(output, "particles.csv"), index=False)
-    
 
+
+@minislabs.command(name="display")
+@click.option('--class_dir', type=str, help="Path to Relion 2D classification results")
+@click.option('--particle_stack', type=str, help="Path to input particle stack used for classification")
+@click.option('--particle_coords', type=str, help="Path to csv file specifying the coordinates corresponding to stack")
+@click.option('--config', type=str, help="Copick configuration file")
+@click.pass_context
+def display(ctx, class_dir: str, particle_stack: str, particle_coords: str=None, config: str=None):        
+    """
+    Display the results of a 2D classification run: both the classes and the
+    constituent particles of the selected class(es). Support interactive export
+    of selected classes to a copick project. The final classification iteration
+    from class_dir is loaded.
+    """
+
+    from sifter.display.base_class2d import Classification2D
+    from sifter.display.app_class2d import build_app
+    
+    c2d = Classification2D(class_dir, particle_stack, particle_coords, config)
+    build_app(c2d).launch(share=True)
+
+    
 command = minislabs
