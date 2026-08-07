@@ -37,8 +37,8 @@ class Classification2D:
     particles      : ndarray of shape (n_particles, h, w) 
     class_assignments : (n_particles,) int ndarray, value = class index per particle
     metadata       : dict[name -> (n_particles,) numerical ndarray] used to reorder
-    picks          : coordinates of particles, Optional 
-    root           : copick configuration file, Optional 
+    picks          : coordinates of particles
+    root           : root to copick project
     """
 
     def __init__(self, class_dir: str, particle_stack: str, picks: str=None, config: str=None):
