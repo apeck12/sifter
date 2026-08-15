@@ -108,7 +108,7 @@ def fourier_resample(
     volume: np.ndarray,
     pixel_size_in: float,
     pixel_size_out: float,
-    pad_factor: float=0.1,
+    pad_factor: float=2,
     taper_fraction: float=0.1,
 ) -> np.ndarray:
     """
@@ -281,7 +281,7 @@ def fourier_resample_torch(
     volume: torch.Tensor,
     pixel_size_in: float,
     pixel_size_out: float,
-    pad_factor: float = 0.1,
+    pad_factor: float = 2,
     taper_fraction: float = 0.1,
 ) -> torch.Tensor:
     """
