@@ -29,6 +29,7 @@ dependencies = [
     "click",
     "rich-click",
     "copick-utils",
+    "copick-torch",
     "multiprocess",
     "ipython",
     "argparse",
