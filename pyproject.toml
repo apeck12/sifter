@@ -29,12 +29,15 @@ dependencies = [
     "click",
     "rich-click",
     "copick-utils",
+    "copick-torch",
     "multiprocess",
     "ipython",
-    "pytest",
     "argparse",
     "typer[all]",
-    "pytest"
+    "pytest",
+    "torch",
+    "gradio",
+    "pillow"
 ]
 
 [project.optional-dependencies]
@@ -43,6 +46,9 @@ dev = [
     "black>=24.8.0",
     "pre-commit>=3.8.0",
 ]
+
+[project.scripts]
+sifter = "sifter.cli:main"
 
 # Keep the hatch.version config so release-please can update both files
 [tool.hatch.version]

@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import sifter.particle.rotation as rotation
 from scipy.spatial.transform import Rotation
+from typing import Optional, Dict, List, Sequence, Union
 
 
 def reliability_from_pairs(df1: pd.DataFrame, df2: pd.DataFrame) -> pd.DataFrame:
@@ -72,3 +73,41 @@ def reliability_from_multiple(dfs: dict) -> pd.DataFrame:
     df = pd.DataFrame(compiled, columns=['x', 'y', 'z', 'cerror', 'rot', 'tilt', 'psi', 'rerror'])
     df.insert(0, 'run', dfs[list(dfs.keys())[0]].run.values)
     return df
+
+
+def process_replicates(
+    refine_stars: List[str], xdim: int, ydim: int, zdim: int, pixel_size: float, diameter: float,
+) -> pd.DataFrame:
+    """
+    Process replicate runs from 3D template-based refinement:
+    1. compute the per-particle discrepancy metrics, and
+    2. omit particles too near tomogram boundaries.
+
+    Parameters
+    ----------
+    refine_stars: list
+        list of final data starfiles from replicate refinement runs
+    xdim: int
+        x dimensions of the tilt-series
+    ydim: int
+        y dimensions of the tilt-series
+    zdim: int
+        number of depth pixels tomograms were reconstructed with
+    pixel_size: float
+        pixel size of tilt-series in Angstrom
+    diameter: float
+        particles within this distance to the tomogram edge will be removed 
+        
+    Returns
+    -------
+    picks: pd.DataFrame,
+        compiled average positions and orientations and their errors
+    """
+    from sifter.dataio.relion import convert_from_relion5
+    from sifter.particle.select import omit_edge_particles
+
+    global_shifts = np.array([xdim * pixel_size, ydim * pixel_size, zdim * pixel_size])
+    dfs = {i:convert_from_relion5(rs, global_shifts=global_shifts) for i,rs in enumerate(refine_stars)}
+    picks = reliability_from_multiple(dfs)
+    picks = omit_edge_particles(picks, diameter, xdim, ydim, zdim, pixel_size)
+    return picks

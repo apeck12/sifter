@@ -1,5 +1,7 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
+import torch
+import torch.nn.functional as F
 
 
 def rodrigues_rotation(axis: np.ndarray, theta: float) -> np.ndarray:
@@ -167,3 +169,188 @@ def geodesic_midpoint_pairs(R1, R2):
 
     # Midpoint in global frame
     return (Rotation.from_matrix(R1) * half).as_matrix()
+
+
+def per_rotation_projection(acc, chunk):
+    """
+    Reduce a chunk of rotated volumes to per-rotation projections along
+    the D axis of a (M, D, H, W) tesnor and accumulate across chunks.
+ 
+    Intended as the `reduce_fn` argument to batch_rotate_grid_sample_chunked 
+    to generate a projection computed independently for every rotation without 
+    materializing the full (M, D, H, W) stack of rotated volumes at once.
+  
+    Parameters
+    ----------
+    acc : torch.Tensor of shape (n_so_far, H, W), or None
+        The projections accumulated from previous chunks, where
+        n_so_far is the number of rotations processed before this
+        chunk. None on the first call (i.e. no chunks processed yet).
+    
+    chunk : torch.Tensor, shape (chunk_size, D, H, W)
+        The current chunk's rotated volumes, as produced internally by
+        batch_rotate_grid_sample_chunked -- chunk_size rotations, each
+        a full (D, H, W) volume.
+ 
+    Returns
+    -------
+    torch.Tensor, shape (n_so_far + chunk_size, H, W)
+        `acc` with this chunk's per-rotation D-axis projections
+        appended along the rotation axis. After the final chunk, this
+        has shape (M, H, W): one (H, W) projection per rotation.
+    """    
+    reduced = chunk.sum(axis=1)  # (chunk_size, H, W)
+    if acc is None:
+        return reduced
+    return torch.cat([acc, reduced], dim=0)
+
+
+def _rotate_chunk(
+    volume: torch.tensor, matrices: torch.tensor, mode: str='bilinear',
+    padding_mode: str='zeros', voxel_spacing: float=None,
+    align_corners: bool=True
+) -> torch.Tensor:
+    """
+    Apply a batch of rotation/affine matrices to one volume via grid_sample.
+ 
+    Parameters
+    ----------
+    volume : torch.Tensor, shape (D, H, W)
+        The input volume. Move to GPU beforehand (volume.cuda()) to run
+        there -- everything else follows the input's device/dtype.
+    matrices : torch.Tensor, shape (M, 3, 3)
+        M rotation (or general linear) matrices, in (D, H, W) axis order,
+        mapping OUTPUT center-relative coords -> INPUT center-relative
+        coords (rotation is always about the volume center here).
+    mode : str
+        'bilinear' (trilinear) or 'nearest'.
+    padding_mode : str
+        'zeros', 'border', or 'reflection'.
+    voxel_spacing : tuple of 3 floats, optional
+        Physical spacing per axis (dD, dH, dW), only needed for non-cubic
+        volumes where you want a geometrically correct rotation rather
+        than one distorted by the normalized-cube aspect ratio.
+    align_corners : bool
+        Passed through to grid_sample; True matches the convention used
+        here (corner voxel centers map exactly to -1/+1).
+ 
+    Returns
+    -------
+    out : torch.Tensor, shape (M, D, H, W)
+        One rotated volume per input matrix.
+    """
+    assert volume.dim() == 3, "volume must be shape (D, H, W)"
+    D, H, W = volume.shape
+    M = matrices.shape[0]
+    device, dtype = volume.device, volume.dtype
+    matrices = matrices.to(device=device, dtype=dtype)
+ 
+    # Normalized output coordinate grid in (D, H, W) axis order, each in
+    # [-1, 1], 0 at the center (align_corners=True convention).
+    d = torch.linspace(-1, 1, D, device=device, dtype=dtype)
+    h = torch.linspace(-1, 1, H, device=device, dtype=dtype)
+    w = torch.linspace(-1, 1, W, device=device, dtype=dtype)
+    gd, gh, gw = torch.meshgrid(d, h, w, indexing='ij')
+    grid_dhw = torch.stack([gd, gh, gw], dim=0)  # (3, D, H, W)
+ 
+    if voxel_spacing is not None:
+        spacing = torch.tensor(voxel_spacing, device=device, dtype=dtype)
+        half_extent = spacing * torch.tensor([D - 1, H - 1, W - 1],
+                                              device=device, dtype=dtype) / 2.0
+        grid_phys = grid_dhw * half_extent.view(3, 1, 1, 1)
+        coords_phys = torch.einsum('mij,jdhw->midhw', matrices, grid_phys)
+        coords_dhw = coords_phys / half_extent.view(1, 3, 1, 1, 1)
+    else:
+        coords_dhw = torch.einsum('mij,jdhw->midhw', matrices, grid_dhw)
+        
+    # coords_dhw: (M, 3, D, H, W), coordinate axis order (D, H, W)
+    # grid_sample wants grid shape (M, D, H, W, 3) with the LAST dim
+    # ordered (x, y, z) = (W, H, D) -- reverse of our (D, H, W) order.
+    grid = coords_dhw.flip(1).permute(0, 2, 3, 4, 1)
+ 
+    # Reuse the same volume for every matrix via expand (no memory copy).
+    vol_batch = volume.view(1, 1, D, H, W).expand(M, 1, D, H, W)
+ 
+    out = F.grid_sample(vol_batch, grid, mode=mode, padding_mode=padding_mode,
+                         align_corners=align_corners)  # (M, 1, D, H, W)
+    return out[:, 0]  # (M, D, H, W)
+
+
+def batch_rotate_grid_sample_chunked(
+    volume, matrices, mode='bilinear',
+    padding_mode='zeros', voxel_spacing=None,
+    align_corners=True, chunk_size=8, 
+    out_device='cpu', reduce_fn=None,
+):
+    """
+    Memory-bounded batched rotation via grid_sample.
+ 
+    Parameters
+    ----------
+    volume : torch.Tensor, shape (D, H, W)
+        Ideally float32. Put it on the device you want compute to run on
+        (e.g. volume.cuda()).
+    matrices : torch.Tensor, shape (M, 3, 3)
+        Can live on CPU; each chunk gets moved to volume's device.
+    mode : str
+        'bilinear' (trilinear) or 'nearest'.
+    padding_mode : str
+        'zeros', 'border', or 'reflection'.
+    voxel_spacing : tuple of 3 floats, optional
+        Physical spacing per axis (dD, dH, dW), only needed for non-cubic
+        volumes where you want a geometrically correct rotation rather
+        than one distorted by the normalized-cube aspect ratio.
+    align_corners : bool
+        Passed through to grid_sample; True matches the convention used
+        here (corner voxel centers map exactly to -1/+1).
+    chunk_size : int
+        Number of matrices processed per grid_sample call. Lower this if
+        you're still OOMing; raise it (for more throughput) if you have
+        memory to spare. See module docstring for how to pick this.
+    out_device : str or torch.device or None
+        Where to accumulate results. 'cpu' (default) keeps GPU memory
+        free for the next chunk -- important when M is large. Pass None
+        or the same device as `volume` to keep everything on-device (only
+        do this if you know the full (M, D, H, W) output fits).
+        Ignored if `reduce_fn` is given.
+    reduce_fn : callable or None
+        If given, called as `running = reduce_fn(running, chunk_out)` after
+        each chunk (running=None on the first call) instead of storing
+        every individual output. Use this whenever you don't actually need
+        every rotated volume kept around -- e.g.:
+            reduce_fn=lambda acc, x: x.sum(0) if acc is None else acc + x.sum(0)
+        for a running sum, or a running max, etc. This is the biggest
+        memory win when applicable, since the (M, D, H, W) stack is never
+        materialized at all.
+ 
+    Returns
+    -------
+    If reduce_fn is None: torch.Tensor, shape (M, D, H, W), on out_device.
+    If reduce_fn is given: reduce_fn's running accumulator 
+    """
+    M = matrices.shape[0]
+    results = [] if reduce_fn is None else None
+    running = None
+ 
+    with torch.no_grad():
+        for start in range(0, M, chunk_size):
+            mats_chunk = matrices[start:start + chunk_size].to(
+                device=volume.device, dtype=volume.dtype)
+ 
+            chunk_out = _rotate_chunk(volume, mats_chunk, mode, padding_mode,
+                                       voxel_spacing, align_corners)
+ 
+            if reduce_fn is not None:
+                running = reduce_fn(running, chunk_out)
+                del chunk_out  # free this chunk's memory before the next iteration
+            else:
+                dest = chunk_out if out_device is None else chunk_out.to(out_device)
+                results.append(dest)
+                del chunk_out
+ 
+            if volume.is_cuda:
+                torch.cuda.empty_cache()  # return freed memory to the allocator
+ 
+    if reduce_fn is not None:
+        return running
+    return torch.cat(results, dim=0)

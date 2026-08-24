@@ -61,50 +61,50 @@ def convert_from_relion5(
     return df_convert
 
 
-def make_stack_starfile(
-    in_stack: str,
-    out_star: str,
-    angpix_tiltseries: float,
-    ctf_corrected: bool = True,
-    eulers: np.ndarray = None,
+def make_particles_starfile(
+    fname: str,
+    stack_shape: tuple,
+    voxel_spacing: float,
+    ctf_precomputed: bool=True,
 ) -> None:
     """
-    Generate a Relion starfile for the input particle stack.
-
+    Generate a particles starfile corresponding to the particles mrcs file,
+    following Relion's 1-indexing convention.
+    
     Parameters
     ----------
-    in_stack: input particle stack in .mrcs format
-    out_star: output star file
-    angpix_tiltseries: tilt-series pixel size
-    ctf_corrected: CTF has already been corrected
-    eulers: array of Euler angles in Relion-convention
+    fname: str
+        path to corresponding particles mrcs file
+    stack_shape: tuple
+        stack dimensions (n_particles, xdim, ydim)
+    voxel_spacing: float
+        stack pixel size in Angstrom
+    ctf_precomputed: bool, default True
+        whether stack is CTF-premultiplied
     """
-    fname = os.path.basename(in_stack)
-    angpix_tomo = get_voxel_size(in_stack)
-    n_particles, extract_dim, extract_dim_y = get_dimensions(in_stack)
-    assert extract_dim == extract_dim_y
+    
+    assert stack_shape[1] == stack_shape[2], "Extraction shape must be same in x and y"
+    
+    grp_optics = pd.DataFrame.from_dict([{
+        'rlnVoltage': 300.0,
+        'rlnSphericalAberration': 2.7,
+        'rlnAmplitudeContrast': 0.1,
+        'rlnOpticsGroup': 1,
+        'rlnOpticsGroupName': 'optics1',
+        'rlnCtfDataAreCtfPremultiplied': 1 if ctf_precomputed else 0,
+        'rlnImageDimensionality': 2,
+        'rlnImagePixelSize': voxel_spacing,
+        'rlnImageSize': stack_shape[1],
+    }])
 
-    grp_optics = {
-        'rlnVoltage': [300.0],
-        'rlnSphericalAberration': [2.7],
-        'rlnAmplitudeContrast': [0.1],
-        'rlnTomoTiltSeriesPixelSize': [angpix_tiltseries],
-        'rlnOpticsGroup': [1],
-        'rlnOpticsGroupName': ['optics1'],
-        'rlnCtfDataAreCtfPremultiplied': [1 if ctf_corrected else 0],
-        'rlnImageDimensionality': [2],
-        'rlnImagePixelSize': [angpix_tomo],
-        'rlnImageSize': [extract_dim],
-    }
-
-    grp_particles = {
-        'rlnImageName': [f"{num}@{fname}" for num in range(n_particles)],
-        'rlnOpticsGroup': n_particles * [1],
-        'rlnGroupNumber': n_particles * [1],
-    }
-    if eulers is not None:
-        for i,key in enumerate(['rlnAngleRot', 'rlnAngleTilt', 'rlnAnglePsi']):
-            grp_particles[key] = eulers[:,i]
-
-    dstack = {'optics': pd.DataFrame.from_dict(grp_optics), 'particles': pd.DataFrame.from_dict(grp_particles)}
-    starfile.write(dstack, out_star)
+    prefix = os.path.basename(fname)
+    grp_particles = pd.DataFrame.from_dict({
+        'rlnImageName': [f"{num+1}@{prefix}" for num in range(stack_shape[0])],
+        'rlnOpticsGroup': stack_shape[0] * [1],
+        'rlnGroupNumber': stack_shape[0] * [1],
+    })
+    
+    out_star = fname.replace(".mrcs", ".star")
+    stack_manager = {'optics': grp_optics, 'particles': grp_particles}
+    starfile.write(stack_manager, out_star)
+    print(f"Wrote particles starfile to {out_star}")
