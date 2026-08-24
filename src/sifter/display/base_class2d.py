@@ -1,4 +1,5 @@
 import os
+import csv
 import glob
 import starfile
 import numpy as np
@@ -26,6 +27,25 @@ def natural_sort_key(string):
     return [int(text) if text.isdigit() else text.lower() for text in parts]
 
 
+def add_export(filepath: str, header: list, row: list):
+    """
+    Add an entry documenting which classes were exported to which 
+    copick particle/user_id/session_id.
+    
+    Parameters
+    ----------
+    filepath: str, tab-separated CSV file documenting exports
+    header: header describing column values
+    row: next entry to add to filepath
+    """
+    file_exists = os.path.exists(filepath)
+    with open(filepath, 'a', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f, delimiter='\t')
+        if not file_exists:
+            writer.writerow(header)
+        writer.writerow(row)
+        
+
 class Classification2D:
     """
     Container for a 2D classification result for interactive
@@ -33,6 +53,7 @@ class Classification2D:
 
     Attributes
     ----------
+    class_dir      : path to 2D classification results directory
     class_averages : (n_classes, H, W) ndarray
     particles      : ndarray of shape (n_particles, h, w) 
     class_assignments : (n_particles,) int ndarray, value = class index per particle
@@ -54,7 +75,8 @@ class Classification2D:
         config: str, Optional
             copick configuration file for exporting particles from selected classes
         """
-        self._load_classification_results(class_dir)
+        self.class_dir = class_dir
+        self._load_classification_results()
         self.particles = load_mrc(particle_stack)
         assert len(self.particles) == len(self.class_assignments), "particles vs class_assignments length mismatch"
         
@@ -63,11 +85,11 @@ class Classification2D:
         if config is not None:
             self.root = CopickRootFSSpec.from_file(config)
             
-    def _load_classification_results(self, class_dir):
+    def _load_classification_results(self):
         """
         Load the class averages and assignments from the final iteration.
         """
-        iterations = glob.glob(os.path.join(class_dir, "run_it*mrcs"))
+        iterations = glob.glob(os.path.join(self.class_dir, "run_it*mrcs"))
         iterations.sort(key=natural_sort_key)
         class_file = iterations[-1]
         self.class_averages = load_mrc(class_file)
@@ -160,3 +182,9 @@ class Classification2D:
               f"particle: {export_payload['particle_name']}\n", 
               f"user_id: {export_payload['user_id']}\n", 
               f"session_id: {export_payload['session_id']}")
+
+        classes_str = ','.join(str(c+1) for c in export_payload['selected_classes'])
+        header = ['particle', 'userID', 'sessionID', 'classIDs (1-indexed)']
+        entry = [export_payload['particle_name'], export_payload['user_id'], 
+                 export_payload['session_id'], classes_str]
+        add_export(os.path.join(self.class_dir, "export.csv"), header, entry)

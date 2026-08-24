@@ -1,5 +1,24 @@
 import gradio as gr
+import numpy as np
+from PIL import Image, ImageOps
 from sifter.display.base_class2d import Classification2D
+
+
+def _outline_image(img, color=(255, 215, 0), width=2):
+    """Return a copy of img with a colored border/outline added."""
+    if isinstance(img, np.ndarray):
+        pil_img = Image.fromarray(img)
+    elif isinstance(img, Image.Image):
+        pil_img = img.copy()
+    else:
+        # Assume it's a path or file-like; let PIL open it
+        pil_img = Image.open(img)
+
+    if pil_img.mode not in ("RGB", "RGBA"):
+        pil_img = pil_img.convert("RGB")
+
+    outlined = ImageOps.expand(pil_img, border=width, fill=color)
+    return outlined
 
 
 def build_app(data: Classification2D, max_display: int = 500):
@@ -10,6 +29,12 @@ def build_app(data: Classification2D, max_display: int = 500):
 
         # State: now holds a *set* of selected class indices
         selected_classes = gr.State(value=[])
+        # State: tracks which class was most recently selected/clicked;
+        # this is the class whose particles are shown on the right.
+        active_class = gr.State(value=None)
+        # Cache the raw (un-outlined) gallery images/captions so we can
+        # cheaply re-render outlines without recomputing the gallery itself.
+        raw_class_gallery = gr.State(value=data.class_average_gallery())
 
         with gr.Row():
             # ── Column 1 : class averages ──────────────────────────────────
@@ -30,7 +55,7 @@ def build_app(data: Classification2D, max_display: int = 500):
                 )
                 clear_btn = gr.Button("Clear selection", variant="secondary")
 
-            # ── Column 2 : particles for selected classes ──────────────────
+            # ── Column 2 : particles for the most recently selected class ──
             with gr.Column(scale=1):
                 header = gr.Markdown("### Particles\n*Select one or more classes to begin.*")
                 with gr.Row():
@@ -90,45 +115,75 @@ def build_app(data: Classification2D, max_display: int = 500):
                     valid.append(idx)
             return sorted(set(valid))
 
-        def render_particles(class_list: list[int], sort_key: str, desc: bool):
-            """Return (header_markdown, gallery_items) for the current selection."""
+        def _render_class_gallery(raw_gallery, class_list: list[int]):
+            """
+            Build the gallery list to display, outlining any tile whose
+            index is in class_list. `raw_gallery` is expected to be a list
+            of (image, caption) tuples or plain images, matching whatever
+            data.class_average_gallery() returns and whose order corresponds
+            to class indices 0..N-1.
+            """
+            selected_set = set(class_list)
+            rendered = []
+            for idx, item in enumerate(raw_gallery):
+                # Support both (image, caption) tuples and bare images
+                if isinstance(item, (tuple, list)):
+                    img, caption = item[0], item[1] if len(item) > 1 else None
+                else:
+                    img, caption = item, None
+
+                if idx in selected_set:
+                    img = _outline_image(img)
+
+                rendered.append((img, caption) if caption is not None else img)
+            return rendered
+
+        def render_particles(
+            class_list: list[int],
+            active: int | None,
+            sort_key: str,
+            desc: bool,
+        ):
+            """Return (header_markdown, gallery_items) for the active class only."""
             if not class_list:
                 return "### Particles\n*Select one or more classes to begin.*", []
 
+            # Fall back to the last (highest-index) selected class if the
+            # active class isn't set or is no longer part of the selection.
+            if active is None or active not in class_list:
+                active = sorted(class_list)[-1]
+
             key = None if sort_key == "(none)" else sort_key
 
-            # Collect particles across all selected classes
-            all_images: list = []
-            total_count = 0
-            for class_idx in sorted(class_list):
-                n = data.class_population(class_idx)
-                total_count += n
-                # Respect max_display budget across all classes proportionally;
-                # for simplicity we let each class contribute up to max_display
-                # and cap the combined gallery afterwards.
-                imgs = data.particle_gallery_for_class(
-                    class_idx, sort_by=key, descending=desc, max_display=max_display
-                )
-                all_images.extend(imgs)
+            n = data.class_population(active)
+            imgs = data.particle_gallery_for_class(
+                active, sort_by=key, descending=desc, max_display=max_display
+            )
 
-            shown = min(len(all_images), max_display)
-            combined_gallery = all_images[:max_display]
+            shown = min(len(imgs), max_display)
+            gallery_items = imgs[:max_display]
 
-            class_str = ", ".join(str(c) for c in sorted(class_list))
+            other_classes = sorted(c for c in class_list if c != active)
+            context_str = (
+                f" (other selected classes: {', '.join(str(c) for c in other_classes)})"
+                if other_classes
+                else ""
+            )
+
             md = (
-                f"### Particles — Class{'es' if len(class_list) > 1 else ''} "
-                f"{class_str}\n"
-                f"Showing {shown} of {total_count} particles"
+                f"### Particles — Class {active}{context_str}\n"
+                f"Showing {shown} of {n} particles"
                 + (f", ordered by **{key}**" if key else "")
                 + "."
             )
-            return md, combined_gallery
+            return md, gallery_items
 
         # ── callbacks ──────────────────────────────────────────────────────
 
         def on_class_select(
             evt: gr.SelectData,
             current_classes: list[int],
+            raw_gallery,
             sort_key: str,
             desc: bool,
         ):
@@ -136,34 +191,54 @@ def build_app(data: Classification2D, max_display: int = 500):
             class_idx: int = evt.index
             updated = list(current_classes)  # copy
 
-            if class_idx in updated:
-                updated.remove(class_idx)
-            else:
+            newly_selected = class_idx not in updated
+            if newly_selected:
                 updated.append(class_idx)
+            else:
+                updated.remove(class_idx)
 
             updated = sorted(updated)
             text = _classes_to_text(updated)
-            md, gallery = render_particles(updated, sort_key, desc)
-            return updated, text, md, gallery
+
+            # The clicked class becomes "active" if it was just selected.
+            # If it was just deselected, fall back to the last remaining
+            # selection (handled inside render_particles).
+            new_active = class_idx if newly_selected else None
+
+            md, gallery = render_particles(updated, new_active, sort_key, desc)
+            outlined_class_gallery = _render_class_gallery(raw_gallery, updated)
+
+            # Determine the actual active class used for rendering so we can
+            # persist it in state (mirrors the fallback logic above).
+            if new_active is None or new_active not in updated:
+                new_active = sorted(updated)[-1] if updated else None
+
+            return updated, new_active, text, md, gallery, outlined_class_gallery
 
         def on_text_change(
             text: str,
+            raw_gallery,
             sort_key: str,
             desc: bool,
         ):
             """Re-render when the user edits the class-number text box."""
             class_list = _text_to_classes(text)
-            md, gallery = render_particles(class_list, sort_key, desc)
-            return class_list, md, gallery
+            new_active = class_list[-1] if class_list else None
+            md, gallery = render_particles(class_list, new_active, sort_key, desc)
+            outlined_class_gallery = _render_class_gallery(raw_gallery, class_list)
+            return class_list, new_active, md, gallery, outlined_class_gallery
 
-        def on_clear(sort_key: str, desc: bool):
+        def on_clear(raw_gallery, sort_key: str, desc: bool):
             """Clear all selections."""
-            md, gallery = render_particles([], sort_key, desc)
-            return [], "", md, gallery
+            md, gallery = render_particles([], None, sort_key, desc)
+            outlined_class_gallery = _render_class_gallery(raw_gallery, [])
+            return [], None, "", md, gallery, outlined_class_gallery
 
-        def on_sort_change(class_list: list[int], sort_key: str, desc: bool):
+        def on_sort_change(
+            class_list: list[int], active: int | None, sort_key: str, desc: bool
+        ):
             """Re-render particles when sort options change."""
-            md, gallery = render_particles(class_list, sort_key, desc)
+            md, gallery = render_particles(class_list, active, sort_key, desc)
             return md, gallery
 
         def on_export(
@@ -207,26 +282,26 @@ def build_app(data: Classification2D, max_display: int = 500):
 
         class_gallery.select(
             on_class_select,
-            inputs=[selected_classes, sort_by, descending],
-            outputs=[selected_classes, class_text_input, header, particle_gallery],
+            inputs=[selected_classes, raw_class_gallery, sort_by, descending],
+            outputs=[selected_classes, active_class, class_text_input, header, particle_gallery, class_gallery],
         )
 
         class_text_input.submit(
             on_text_change,
-            inputs=[class_text_input, sort_by, descending],
-            outputs=[selected_classes, header, particle_gallery],
+            inputs=[class_text_input, raw_class_gallery, sort_by, descending],
+            outputs=[selected_classes, active_class, header, particle_gallery, class_gallery],
         )
 
         clear_btn.click(
             on_clear,
-            inputs=[sort_by, descending],
-            outputs=[selected_classes, class_text_input, header, particle_gallery],
+            inputs=[raw_class_gallery, sort_by, descending],
+            outputs=[selected_classes, active_class, class_text_input, header, particle_gallery, class_gallery],
         )
 
         for ctrl in (sort_by, descending):
             ctrl.change(
                 on_sort_change,
-                inputs=[selected_classes, sort_by, descending],
+                inputs=[selected_classes, active_class, sort_by, descending],
                 outputs=[header, particle_gallery],
             )
 
