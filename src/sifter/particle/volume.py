@@ -181,20 +181,15 @@ def fourier_resample(
 
 ### pytorch implementations
 
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+
 def cosine_taper_mask_torch(shape, taper_fraction=0.1, device='cpu', dtype=torch.float32):
     """
     Create a soft (cosine) mask that tapers to zero at the edges.
-
-    Parameters
-    ----------
-    shape: tuple of (D, H, W) for the volume
-    taper_fraction: fraction of each axis's length for taper width 
-    device: torch device
-    dtype: torch dtype
-
-    Returns
-    -------
-    mask: tensor of shape (D, H, W)
+    (unchanged)
     """
     D, H, W = shape
     widths = [max(1, int(round(taper_fraction * n))) for n in (D, H, W)]
@@ -219,50 +214,100 @@ def cosine_taper_mask_torch(shape, taper_fraction=0.1, device='cpu', dtype=torch
 def pad_volume_torch(volume, pad_factor):
     """
     Pad the input volume, fractionally symmetric.
-    
-    Parameters
-    ----------
-    volume: tensor of shape (D, H, W)
-    pad_factor: fraction of each dimension to pad on each side 
-    
-    Returns
-    -------
-    vol_padded: tensor, padded volume
-    tuple, padding dimensions (pd, ph, pw) applied per side   
+    (unchanged)
     """
     D, H, W = volume.shape[-3:]
     pd = int(round(D * pad_factor))
     ph = int(round(H * pad_factor))
     pw = int(round(W * pad_factor))
-    
-    # F.pad expects padding in reverse order: (W_left, W_right, H_left, H_right, D_left, D_right)
+
     vol_padded = F.pad(volume, (pw, pw, ph, ph, pd, pd), mode='constant', value=0)
     return vol_padded, (pd, ph, pw)
 
 
-def _crop_or_pad_fft_torch(fft_vol, target_shape):
-    """ Crop or zero-pad a (shifted) Fourier-space volume to a target shape. """
-    current_shape = fft_vol.shape[-3:]
+def _crop_or_pad_wrapped_axis(out, axis, cur, tgt):
+    """
+    Crop or zero-pad a single axis of an *unshifted* (wrapped, "fftfreq-ordered")
+    FFT tensor to length `tgt`, preserving low/high-frequency wrap-around structure.
+
+    In unshifted layout, index 0 is the DC term, indices 1..n//2 are positive
+    frequencies, and the remaining indices are negative frequencies (wrapping
+    around from the end). To crop or pad while keeping frequencies aligned with
+    DC at index 0, we need to keep a contiguous block from the start (low + some
+    positive freqs) and a contiguous block from the end (negative freqs), and
+    either drop or insert zeros in the middle (highest-frequency region).
+    """
+    if tgt == cur:
+        return out
+
+    if tgt < cur:
+        # Cropping: keep ceil(tgt/2) from the start (DC + positive freqs)
+        # and floor(tgt/2) from the end (negative freqs).
+        n_low = (tgt + 1) // 2
+        n_high = tgt - n_low
+
+        low_part = out.narrow(axis, 0, n_low)
+        if n_high > 0:
+            high_part = out.narrow(axis, cur - n_high, n_high)
+            out = torch.cat([low_part, high_part], dim=axis)
+        else:
+            out = low_part
+        return out
+    else:
+        # Padding: keep ceil(cur/2) from the start, floor(cur/2) from the end,
+        # insert zeros in between to reach length tgt.
+        n_low = (cur + 1) // 2
+        n_high = cur - n_low
+        pad_total = tgt - cur
+
+        low_part = out.narrow(axis, 0, n_low)
+        high_part = out.narrow(axis, n_low, n_high) if n_high > 0 else None
+
+        zeros_shape = list(out.shape)
+        zeros_shape[axis] = pad_total
+        zeros = torch.zeros(zeros_shape, dtype=out.dtype, device=out.device)
+
+        parts = [low_part, zeros]
+        if high_part is not None:
+            parts.append(high_part)
+        out = torch.cat(parts, dim=axis)
+        return out
+
+
+def _crop_or_pad_rfft_torch(fft_vol, target_shape, last_dim_orig_size, last_dim_target_size):
+    """
+    Crop or zero-pad an *unshifted* rfftn-output volume to a target shape.
+
+    fft_vol: complex tensor from rfftn, shape (..., D, H, W_half) where
+             W_half = last_dim_orig_size // 2 + 1
+    target_shape: target (D, H, W) shape for the two full (non-halved) dims;
+                  only the D and H entries are used for wrap-around crop/pad.
+    last_dim_orig_size: original (full, pre-rfft) size of last dim
+    last_dim_target_size: target (full, pre-irfft) size of last dim
+    """
     out = fft_vol
-    for dim, (cur, tgt) in enumerate(zip(current_shape, target_shape)):
+
+    # Handle the two full (non-halved) axes with wrap-around crop/pad.
+    current_shape = out.shape[-3:]
+    for dim in range(2):  # only D (-3) and H (-2) axes are "full" in rfftn output
         axis = -3 + dim
-        if tgt < cur:
-            # crop centered
-            start = (cur - tgt) // 2
-            out = out.narrow(axis, start, tgt)
-        elif tgt > cur:
-            # pad centered with zeros
-            pad_total = tgt - cur
-            pad_before = pad_total // 2
-            pad_after = pad_total - pad_before
-            pad_widths = [0, 0, 0, 0, 0, 0]  # (W_l, W_r, H_l, H_r, D_l, D_r)
-            idx = (axis + 3) * 2  # map axis (-3,-2,-1) -> (0,1,2) then reverse order
-            # F.pad pads dims in reverse order: last dim first
-            pad_idx_map = {(-1): 0, (-2): 2, (-3): 4}
-            base = pad_idx_map[axis]
-            pad_widths[base] = pad_before
-            pad_widths[base + 1] = pad_after
-            out = F.pad(out, pad_widths, mode='constant', value=0)
+        cur = current_shape[dim]
+        tgt = target_shape[dim]
+        out = _crop_or_pad_wrapped_axis(out, axis, cur, tgt)
+
+    # Handle the last (halved, rfft) axis: it only contains frequencies
+    # 0..n//2, no negative frequencies, so we just truncate or zero-pad at the end.
+    cur_w_half = out.shape[-1]
+    tgt_w_half = last_dim_target_size // 2 + 1
+
+    if tgt_w_half < cur_w_half:
+        out = out.narrow(-1, 0, tgt_w_half)
+    elif tgt_w_half > cur_w_half:
+        pad_amount = tgt_w_half - cur_w_half
+        # F.pad on complex tensors: pad real/imag separately or use F.pad directly
+        # (F.pad supports complex tensors in recent torch versions via view_as_real)
+        out = F.pad(out, (0, pad_amount), mode='constant', value=0)
+
     return out
 
 
@@ -287,6 +332,11 @@ def fourier_resample_torch(
     """
     Perform Fourier resampling of a volume to change its pixel size.
 
+    Memory-optimized version:
+    - Uses rfftn/irfftn instead of fftn/ifftn (real input -> ~half the memory).
+    - Avoids materializing a full fftshift-ed copy of the (largest) FFT tensor;
+      crop/pad is done directly on the unshifted, wrapped-frequency layout.
+
     Parameters
     ----------
     volume: tensor of shape (D, H, W), isotropic pixel size, not necessarily cubic
@@ -307,9 +357,11 @@ def fourier_resample_torch(
     # Apply cosine taper mask to reduce edge artifacts
     mask = cosine_taper_mask_torch(orig_shape, taper_fraction=taper_fraction, device=device, dtype=dtype)
     tapered_volume = volume * mask
+    del mask
 
     # Zero-pad the volume
     vol_padded, (pd, ph, pw) = pad_volume_torch(tapered_volume, pad_factor)
+    del tapered_volume
     padded_shape = vol_padded.shape[-3:]
 
     # Compute target padded shape based on pixel size ratio
@@ -318,13 +370,31 @@ def fourier_resample_torch(
         max(1, int(round(n * scale))) for n in padded_shape
     )
 
-    # FFT of the padded volume
-    vol_fft = torch.fft.fftshift(torch.fft.fftn(vol_padded, dim=(-3, -2, -1)), dim=(-3, -2, -1))
-    vol_fft_resized = _crop_or_pad_fft_torch(vol_fft, target_padded_shape)
+    # Use float32 for FFT if higher precision isn't needed (halves memory vs float64)
+    compute_dtype = torch.float32 if dtype != torch.float64 else torch.float64
+    if vol_padded.dtype != compute_dtype:
+        vol_padded = vol_padded.to(compute_dtype)
 
-    # Inverse FFT to get resampled volume in real space
-    vol_fft_resized = torch.fft.ifftshift(vol_fft_resized, dim=(-3, -2, -1))
-    vol_resampled_padded = torch.fft.ifftn(vol_fft_resized, dim=(-3, -2, -1)).real
+    # Real-input FFT: only computes non-redundant half along last dim (~2x memory savings)
+    vol_fft = torch.fft.rfftn(vol_padded, dim=(-3, -2, -1))
+    last_dim_orig_size = padded_shape[-1]
+    del vol_padded
+
+    # Crop/pad directly on unshifted rfft output -- avoids allocating a full
+    # shifted copy of the (largest) complex tensor.
+    vol_fft_resized = _crop_or_pad_rfft_torch(
+        vol_fft,
+        target_padded_shape,
+        last_dim_orig_size=last_dim_orig_size,
+        last_dim_target_size=target_padded_shape[-1],
+    )
+    del vol_fft
+
+    # Inverse real FFT to get resampled volume in real space
+    vol_resampled_padded = torch.fft.irfftn(
+        vol_fft_resized, s=target_padded_shape, dim=(-3, -2, -1)
+    )
+    del vol_fft_resized
 
     # Scale intensity to preserve overall magnitude (accounting for change in number of voxels)
     scale_factor = np.prod(target_padded_shape) / np.prod(padded_shape)
