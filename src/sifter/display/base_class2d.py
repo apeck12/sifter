@@ -10,7 +10,6 @@ from scipy.spatial.transform import Rotation
 from dataclasses import dataclass, field
 from PIL import Image, ImageOps
 from sifter.display.helpers import to_pil, add_export
-from typing import Optional, Dict, List, Sequence, Union, Tuple
 from copick_torch.filters.downsample import FourierRescale3D
 from sifter.dataio.copicker import coords_to_copick
 from sifter.dataio.mrc import load_mrc, get_voxel_size
@@ -19,6 +18,7 @@ from sifter.particle.rotation import (
     batch_rotate_grid_sample_chunked,
     per_rotation_projection,
 )
+from typing import Optional, Dict, List, Sequence, Union, Tuple, Set
 
 
 def natural_sort_key(string):
@@ -116,6 +116,7 @@ class Classification2D:
                         compare_to_template() (no volume/projection data persists)
     reference_labels  : List[str], labels of reference volumes compared so far
     selected_classes  : List[int] of class_ids currently selected for export
+    excluded_particles: Set[int] of global particle indices excluded from export
     template_size_policy : str, "largest" or "smallest"
                         Controls how templates from different-sized reference volumes 
                         are standardized for display -- padded or cropped
@@ -149,6 +150,7 @@ class Classification2D:
         self.reference_labels: List[str] = []
         self.selected_classes: List[int] = []
         self.classes: List[ClassData] = []
+        self.excluded_particles: Set[int] = set()
         self._populate_classes()
 
         assert template_size_policy in ("largest", "smallest")
@@ -497,6 +499,30 @@ class Classification2D:
             rows.append([c.class_id, c.num_particles, cc_summary])
         return rows
 
+    # -- particle exclusion management ----------------------------------
+    def toggle_particle_exclusion(self, particle_idx: int) -> bool:
+        """Toggle exclusion state of a (global) particle index.
+        Returns True if the particle is now excluded, False if it was
+        un-excluded."""
+        if particle_idx in self.excluded_particles:
+            self.excluded_particles.remove(particle_idx)
+            return False
+        self.excluded_particles.add(particle_idx)
+        return True
+
+    def is_particle_excluded(self, particle_idx: int) -> bool:
+        return particle_idx in self.excluded_particles
+
+    def excluded_mask(self) -> np.ndarray:
+        """Boolean mask, shape (n_particles,), True where a particle is
+        marked for exclusion from export."""
+        mask = np.zeros(self.n_particles, dtype=bool)
+        if self.excluded_particles:
+            idxs = np.fromiter(self.excluded_particles, dtype=int)
+            idxs = idxs[(idxs >= 0) & (idxs < self.n_particles)]
+            mask[idxs] = True
+        return mask
+    
     # -- export ----------------------------------------------------------
     def export_selection(self, export_payload: dict):
         """Export particles assigned from the selected classes to a copick project."""
@@ -504,13 +530,17 @@ class Classification2D:
             raise ValueError("Missing input needed for export functionality")
 
         selected_classes = export_payload.get('selected_classes', self.selected_classes)
-
-        indices = np.isin(self.class_assignments, selected_classes)
+        mask_selected = np.isin(self.class_assignments, selected_classes)
+        mask_excluded = self.excluded_mask()
+        indices = mask_selected & ~mask_excluded
+        n_excluded = int(np.sum(mask_selected & mask_excluded))
+        
         selection = self.picks[indices]
         coords_to_copick(
             self.root, selection, export_payload['particle_name'],
             export_payload['user_id'], export_payload['session_id'],
         )
+        exclusion_note = f" ({n_excluded} excluded particles skipped)" if n_excluded else ""
         print(f"Exported {len(selection)} picks to:\n",
               f"particle: {export_payload['particle_name']}\n",
               f"user_id: {export_payload['user_id']}\n",

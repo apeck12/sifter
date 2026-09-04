@@ -1,6 +1,6 @@
 import gradio as gr
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageDraw
 from sifter.display.base_class2d import Classification2D
 from typing import Optional, Dict, List, Sequence, Union, Tuple
 
@@ -24,6 +24,28 @@ def _outline_image(img, color=(255, 215, 0), width=2):
 
     outlined = ImageOps.expand(pil_img, border=width, fill=color)
     return outlined
+
+
+def _mark_excluded_image(img, color=(140, 140, 140), width=3):
+    """Return a copy of img marked as excluded: a grey outline plus a
+    diagonal 'X' overlay, visible even at small thumbnail sizes."""
+    if isinstance(img, np.ndarray):
+        pil_img = Image.fromarray(img)
+    elif isinstance(img, Image.Image):
+        pil_img = img.copy()
+    else:
+        pil_img = Image.open(img)
+
+    if pil_img.mode != "RGBA":
+        pil_img = pil_img.convert("RGBA")
+
+    draw = ImageDraw.Draw(pil_img)
+    w, h = pil_img.size
+    line_color = color + (220,)
+    draw.line([(0, 0), (w, h)], fill=line_color, width=max(1, width))
+    draw.line([(0, h), (w, 0)], fill=line_color, width=max(1, width))
+
+    return ImageOps.expand(pil_img, border=width, fill=color)
 
 
 def _pad_gallery(items: list, columns: int) -> list:
@@ -80,6 +102,10 @@ def build_app(
         raw_class_gallery = gr.State(value=data.class_average_gallery(ref_label=None))
         # Maps gallery position -> actual class_id for the *current* sort mode.
         class_order = gr.State(value=data.display_order(ref_label=None))
+        # Maps particle-gallery position -> global particle index for the
+        # currently displayed class, so clicks can be mapped back to the
+        # correct particle for exclusion toggling.
+        particle_order = gr.State(value=[])
 
         with gr.Row():
             # ── Column 1 : class averages (top) + particles (below) ────────
@@ -119,7 +145,7 @@ def build_app(
                 particle_gallery = gr.Gallery(
                     columns=5,
                     height=600,
-                    allow_preview=True,
+                    allow_preview=False,
                     label="Particles",
                 )
 
@@ -146,7 +172,7 @@ def build_app(
                     columns=5,              # match class_gallery's columns so tiles are the same size
                     height=220,             # only affects viewport height, not tile size
                     object_fit="contain",   # match class_gallery's image scaling behavior
-                    allow_preview=True,
+                    allow_preview=False,
                     elem_id="template-gallery",
                     show_label=False,
                 )
@@ -232,7 +258,7 @@ def build_app(
         ):
             """Return (header_markdown, gallery_items) for the active class only."""
             if not class_list:
-                return "### Particles\n*Select one or more classes to begin.*", []
+                return "### Particles\n*Select one or more classes to begin.*", [], []
 
             if active is None or active not in class_list:
                 active = sorted(class_list)[-1]
@@ -240,12 +266,20 @@ def build_app(
             key = None if sort_key == "(none)" else sort_key
 
             n = data.class_population(active)
+            idx = data.particle_indices_for_class(active, sort_by=key, descending=desc)
+            idx = idx[:max_display]
             imgs = data.particle_gallery_for_class(
                 active, sort_by=key, descending=desc, max_display=max_display
             )
 
+            gallery_items = []
+            for pos, (img, cap) in enumerate(imgs):
+                global_idx = int(idx[pos]) if pos < len(idx) else None
+                if global_idx is not None and data.is_particle_excluded(global_idx):
+                    img = _mark_excluded_image(img)
+                    cap = f"{cap}  [excluded]"
+                gallery_items.append((img, cap))            
             shown = min(len(imgs), max_display)
-            gallery_items = imgs[:max_display]
 
             other_classes = sorted(c for c in class_list if c != active)
             context_str = (
@@ -258,9 +292,9 @@ def build_app(
                 f"### Particles — Class {active}{context_str}\n"
                 f"Showing {shown} of {n} particles"
                 + (f", ordered by **{key}**" if key else "")
-                + "."
+                + ".  Click a particle to mark/unmark it for exclusion from export."
             )
-            return md, gallery_items
+            return md, gallery_items, [int(i) for i in idx]
 
         def render_templates(active: int | None):
             """Return (gallery_items, markdown) of best-matching template
@@ -313,7 +347,7 @@ def build_app(
 
             new_active = class_idx if newly_selected else None
 
-            md, gallery = render_particles(updated, new_active, sort_key, desc)
+            md, gallery, p_order = render_particles(updated, new_active, sort_key, desc)
             outlined_class_gallery = _render_class_gallery(raw_gallery, order, updated)
 
             if new_active is None or new_active not in updated:
@@ -322,7 +356,7 @@ def build_app(
             tmpl_gallery, tmpl_md = render_templates(new_active)
 
             return (
-                updated, new_active, text, md, gallery, outlined_class_gallery,
+                updated, new_active, text, md, gallery, p_order, outlined_class_gallery,
                 tmpl_gallery, tmpl_md,
             )
 
@@ -336,24 +370,24 @@ def build_app(
             """Re-render when the user edits the class-number text box."""
             class_list = _text_to_classes(text)
             new_active = class_list[-1] if class_list else None
-            md, gallery = render_particles(class_list, new_active, sort_key, desc)
+            md, gallery, p_order = render_particles(class_list, new_active, sort_key, desc)
             outlined_class_gallery = _render_class_gallery(raw_gallery, order, class_list)
             tmpl_gallery, tmpl_md = render_templates(new_active)
-            return class_list, new_active, md, gallery, outlined_class_gallery, tmpl_gallery, tmpl_md
+            return class_list, new_active, md, gallery, p_order, outlined_class_gallery, tmpl_gallery, tmpl_md
 
         def on_clear(raw_gallery, order, sort_key: str, desc: bool):
             """Clear all selections."""
-            md, gallery = render_particles([], None, sort_key, desc)
+            md, gallery, p_order = render_particles([], None, sort_key, desc)
             outlined_class_gallery = _render_class_gallery(raw_gallery, order, [])
             tmpl_gallery, tmpl_md = render_templates(None)
-            return [], None, "", md, gallery, outlined_class_gallery, tmpl_gallery, tmpl_md
+            return [], None, "", md, gallery, p_order, outlined_class_gallery, tmpl_gallery, tmpl_md
 
         def on_sort_change(
             class_list: list[int], active: int | None, sort_key: str, desc: bool
         ):
             """Re-render particles when sort options change."""
-            md, gallery = render_particles(class_list, active, sort_key, desc)
-            return md, gallery
+            md, gallery, p_order = render_particles(class_list, active, sort_key, desc)
+            return md, gallery, p_order
 
         def on_class_sort_mode_change(sort_value: str, selected_list: list[int]):
             """Rebuild the class-average gallery/order using the newly
@@ -410,6 +444,25 @@ def build_app(
                 tmpl_gallery, tmpl_md, status,
             )
 
+        def on_particle_select(
+            evt: gr.SelectData,
+            order: list[int],
+            class_list: list[int],
+            active: int | None,
+            sort_key: str,
+            desc: bool,
+        ):
+            """Toggle exclusion for the clicked particle, then re-render."""
+            pos: int = evt.index
+            if pos >= len(order):
+                return gr.update(), gr.update(), order
+
+            global_idx = order[pos]
+            data.toggle_particle_exclusion(global_idx)
+
+            md, gallery, new_order = render_particles(class_list, active, sort_key, desc)
+            return md, gallery, new_order
+
         def on_export(
             class_list: list[int],
             particle_name: str,
@@ -454,7 +507,7 @@ def build_app(
             inputs=[selected_classes, raw_class_gallery, class_order, sort_by, descending],
             outputs=[
                 selected_classes, active_class, class_text_input, header,
-                particle_gallery, class_gallery, template_gallery, template_md,
+                particle_gallery, particle_order, class_gallery, template_gallery, template_md,
             ],
         )
 
@@ -462,7 +515,7 @@ def build_app(
             on_text_change,
             inputs=[class_text_input, raw_class_gallery, class_order, sort_by, descending],
             outputs=[
-                selected_classes, active_class, header, particle_gallery,
+                selected_classes, active_class, header, particle_gallery, particle_order,
                 class_gallery, template_gallery, template_md,
             ],
         )
@@ -472,7 +525,7 @@ def build_app(
             inputs=[raw_class_gallery, class_order, sort_by, descending],
             outputs=[
                 selected_classes, active_class, class_text_input, header,
-                particle_gallery, class_gallery, template_gallery, template_md,
+                particle_gallery, particle_order, class_gallery, template_gallery, template_md,
             ],
         )
 
@@ -480,8 +533,14 @@ def build_app(
             ctrl.change(
                 on_sort_change,
                 inputs=[selected_classes, active_class, sort_by, descending],
-                outputs=[header, particle_gallery],
+                outputs=[header, particle_gallery, particle_order],
             )
+
+        particle_gallery.select(
+            on_particle_select,
+            inputs=[particle_order, selected_classes, active_class, sort_by, descending],
+            outputs=[header, particle_gallery, particle_order],
+        )
 
         class_sort_dropdown.change(
             on_class_sort_mode_change,
