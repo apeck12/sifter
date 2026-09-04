@@ -272,13 +272,11 @@ class Classification2D:
             if ref_label is None:
                 best_cc = self._best_cc(c)
                 if best_cc is not None:
-                    cap += f"  best CC={best_cc:.3f}"
+                    cap += f" | {best_cc:.3f}"
             else:
                 match = c.templates.get(ref_label)
                 if match is not None:
-                    cap += f"  CC={match.cc_value:.3f}"
-                else:
-                    cap += "  (no match)"
+                    cap += f" |{match.cc_value:.3f}"
             items.append((c.average_image, cap))
         return items
 
