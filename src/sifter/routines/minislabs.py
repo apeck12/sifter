@@ -65,20 +65,40 @@ def generate(ctx, config: str, extract_shape: tuple, particle: str, user_id: str
 @click.option('--particle_stack', type=str, help="Path to input particle stack used for classification")
 @click.option('--particle_coords', type=str, help="Path to csv file specifying the coordinates corresponding to stack")
 @click.option('--config', type=str, help="Copick configuration file")
+@click.option('--template', 'templates', type=str, multiple=True, default=(),
+              help="Reference volume to compare against class averages. Format: PATH, or LABEL=PATH to assign a custom label")
+@click.option('--nrot', type=int, default=1000, help="Number of random rotations sampled for projection matching")
+@click.option('--max_shift', type=int, default=1, help="Max pixel shift searched during cross-correlation matching")
 @click.pass_context
-def display(ctx, class_dir: str, particle_stack: str, particle_coords: str=None, config: str=None):        
+def display(ctx, class_dir: str, particle_stack: str, particle_coords: str = None,
+            config: str = None, templates: tuple = (), nrot: int = 1000, max_shift: int = 1):
     """
-    Display the results of a 2D classification run: both the classes and the
-    constituent particles of the selected class(es). Support interactive export
-    of selected classes to a copick project. The final classification iteration
-    from class_dir is loaded.
+    Display the results of 2D classification run, both classes and constituent
+    particles of the currently selected class. Optionally compare to reference 
+    volumes. Export particles from selected classes to a copick project. 
     """
 
     from sifter.display.base_class2d import Classification2D
     from sifter.display.app_class2d import build_app
-    
+
+    def _parse_template_arg(raw: str):
+        if "=" in raw:
+            label, path = raw.split("=", 1)
+            label = label.strip() or None
+            path = path.strip()
+        else:
+            label, path = None, raw.strip()
+        return path, label
+
+    parsed_templates = [_parse_template_arg(t) for t in templates]
+
     c2d = Classification2D(class_dir, particle_stack, particle_coords, config)
-    build_app(c2d).launch(share=True)
+    build_app(
+        c2d,
+        initial_templates=parsed_templates,
+        initial_nrot=nrot,
+        initial_max_shift=max_shift,
+    ).launch(share=True)
 
     
 command = minislabs

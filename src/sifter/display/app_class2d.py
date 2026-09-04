@@ -2,6 +2,7 @@ import gradio as gr
 import numpy as np
 from PIL import Image, ImageOps
 from sifter.display.base_class2d import Classification2D
+from typing import Optional, Dict, List, Sequence, Union, Tuple
 
 
 _CLASS_ID_SORT_VALUE = "__class_id__"
@@ -36,7 +37,23 @@ def _pad_gallery(items: list, columns: int) -> list:
     return items + [(_BLANK_TILE, "")] * pad_count
 
 
-def build_app(data: Classification2D, max_display: int = 500):
+def build_app(
+    data: Classification2D,
+    max_display: int = 500,
+    initial_templates: Optional[List[Tuple[str, Optional[str]]]] = None,
+    initial_nrot: int = 1000,
+    initial_max_shift: int = 1,
+):
+    for path, label in (initial_templates or []):
+        try:
+            data.compare_to_template(
+                path, nrot=initial_nrot, max_shift=initial_max_shift, ref_label=label,
+            )
+            print(f"Compared class averages against reference volume: "
+                  f"{path} (label={label or '<auto>'})")
+        except Exception as e:
+            print(f"⚠️  Failed to compare against reference volume '{path}': {e}")
+
     sort_choices = ["(none)"] + data.metadata_keys
 
     def _class_sort_dropdown_choices():

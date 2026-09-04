@@ -10,7 +10,7 @@ from scipy.spatial.transform import Rotation
 from dataclasses import dataclass, field
 from PIL import Image, ImageOps
 from sifter.display.helpers import to_pil, add_export
-from typing import Optional, Dict, List, Sequence, Union
+from typing import Optional, Dict, List, Sequence, Union, Tuple
 from copick_torch.filters.downsample import FourierRescale3D
 from sifter.dataio.copicker import coords_to_copick
 from sifter.dataio.mrc import load_mrc, get_voxel_size
@@ -77,6 +77,7 @@ class TemplateMatch:
     ref_label: str
     template_image: Image.Image
     cc_value: float
+    raw_array: np.ndarray = field(default=None, repr=False) # native, un-padded projection
 
 
 @dataclass
@@ -115,9 +116,13 @@ class Classification2D:
                         compare_to_template() (no volume/projection data persists)
     reference_labels  : List[str], labels of reference volumes compared so far
     selected_classes  : List[int] of class_ids currently selected for export
+    template_size_policy : str, "largest" or "smallest"
+                        Controls how templates from different-sized reference volumes 
+                        are standardized for display -- padded or cropped
     """
 
-    def __init__(self, class_dir: str, particle_stack: str, picks: str = None, config: str = None):
+    def __init__(self, class_dir: str, particle_stack: str, picks: str = None,
+                 config: str = None, template_size_policy: str = "largest"):
         """
         Parameters
         ----------
@@ -145,6 +150,10 @@ class Classification2D:
         self.selected_classes: List[int] = []
         self.classes: List[ClassData] = []
         self._populate_classes()
+
+        assert template_size_policy in ("largest", "smallest")
+        self.template_size_policy = template_size_policy
+        self.template_shape: Optional[Tuple[int, int]] = None
 
     def _load_classification_results(self):
         """
@@ -353,6 +362,54 @@ class Classification2D:
 
         return volume, class_averages_t
 
+    @staticmethod
+    def _pad_or_crop_2d(array: np.ndarray, target_shape: Tuple[int, int]) -> np.ndarray:
+        """Center-pad (with zeros) and/or center-crop a 2D array to target_shape."""
+        th, tw = target_shape
+        h, w = array.shape
+
+        if h > th:
+            start = (h - th) // 2
+            array = array[start:start + th, :]
+            h = th
+        if w > tw:
+            start = (w - tw) // 2
+            array = array[:, start:start + tw]
+            w = tw
+
+        pad_h, pad_w = th - h, tw - w
+        if pad_h > 0 or pad_w > 0:
+            pad_top, pad_bottom = pad_h // 2, pad_h - pad_h // 2
+            pad_left, pad_right = pad_w // 2, pad_w - pad_w // 2
+            array = np.pad(array, ((pad_top, pad_bottom), (pad_left, pad_right)),
+                            mode="constant", constant_values=0)
+        return array
+
+    def _update_template_shape(self, new_shape: Tuple[int, int]) -> bool:
+        """Update the canonical template display shape given a newly-seen
+        reference's native projection shape. Returns True if it changed."""
+        if self.template_shape is None:
+            self.template_shape = new_shape
+            return True
+
+        old_shape = self.template_shape
+        if self.template_size_policy == "largest":
+            target = (max(old_shape[0], new_shape[0]), max(old_shape[1], new_shape[1]))
+        else:  # "smallest"
+            target = (min(old_shape[0], new_shape[0]), min(old_shape[1], new_shape[1]))
+
+        changed = target != old_shape
+        self.template_shape = target
+        return changed
+
+    def _refresh_all_template_images(self):
+        """Re-derive every stored template's display image from its raw array,
+        standardized to the current canonical template_shape."""
+        for c in self.classes:
+            for match in c.templates.values():
+                padded = self._pad_or_crop_2d(match.raw_array, self.template_shape)
+                match.template_image = to_pil(padded)
+
     def compare_to_template(
         self,
         ref_volume: str,
@@ -397,12 +454,24 @@ class Classification2D:
         match_projs_np = match_projs.cpu().numpy()
         cc_values_np = best.values.cpu().numpy()
 
+        # Reference volumes with different native box sizes yield differently
+        # sized projections even at matched angpix; standardize display size
+        # across ALL templates (old and new) to a common canvas.
+        native_shape = match_projs_np.shape[1:]  # (h, w)
+        self._update_template_shape(native_shape)
+        
         for c in range(self.n_classes):
+            raw = match_projs_np[c]
             self.classes[c].templates[ref_label] = TemplateMatch(
                 ref_label=ref_label,
-                template_image=to_pil(match_projs_np[c]),
+                template_image=to_pil(raw),  # placeholder; standardized below
                 cc_value=float(cc_values_np[c]),
+                raw_array=raw,
             )
+        
+        # Re-derive every template's display image (this reference's new ones,
+        # plus any previously-stored ones) at the current canonical shape.
+        self._refresh_all_template_images()
 
         if ref_label not in self.reference_labels:
             self.reference_labels.append(ref_label)
