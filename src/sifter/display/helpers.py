@@ -1,3 +1,5 @@
+import os
+import csv
 import numpy as np
 from PIL import Image
 
@@ -22,3 +24,22 @@ def to_pil(img2d: np.ndarray) -> Image.Image:
     is optimized for the latter. L mode for greyscale images.
     """
     return Image.fromarray(normalize_to_uint8(img2d), mode="L")
+
+
+def add_export(filepath: str, header: list, row: list):
+    """
+    Add an entry documenting which classes were exported to which 
+    copick particle/user_id/session_id.
+    
+    Parameters
+    ----------
+    filepath: str, tab-separated CSV file documenting exports
+    header: header describing column values
+    row: next entry to add to filepath
+    """
+    file_exists = os.path.exists(filepath)
+    with open(filepath, 'a', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f, delimiter='\t')
+        if not file_exists:
+            writer.writerow(header)
+        writer.writerow(row)
