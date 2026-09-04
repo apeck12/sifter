@@ -4,6 +4,10 @@ from PIL import Image, ImageOps
 from sifter.display.base_class2d import Classification2D
 
 
+_CLASS_ID_SORT_VALUE = "__class_id__"
+_BLANK_TILE = Image.new("RGBA", (1, 1), (0, 0, 0, 0))  # fully transparent 1x1 placeholder
+
+
 def _outline_image(img, color=(255, 215, 0), width=2):
     """Return a copy of img with a colored border/outline added."""
     if isinstance(img, np.ndarray):
@@ -21,31 +25,63 @@ def _outline_image(img, color=(255, 215, 0), width=2):
     return outlined
 
 
+def _pad_gallery(items: list, columns: int) -> list:
+    """Pad gallery items with invisible placeholders so the count is a
+    multiple of `columns`, preventing Gradio from stretching real tiles
+    to fill a partially empty row."""
+    remainder = len(items) % columns
+    if remainder == 0 or not items:
+        return items
+    pad_count = columns - remainder
+    return items + [(_BLANK_TILE, "")] * pad_count
+
+
 def build_app(data: Classification2D, max_display: int = 500):
     sort_choices = ["(none)"] + data.metadata_keys
+
+    def _class_sort_dropdown_choices():
+        """Dropdown choices for sorting the class-average gallery:
+        ascending class_id, plus one descending-CC option per reference
+        volume compared so far."""
+        return [("Class ID (ascending)", _CLASS_ID_SORT_VALUE)] + [
+            (f"CC: {label} (descending)", label) for label in data.reference_labels
+        ]
+
+    def _ref_label_from_sort_value(sort_value: str):
+        return None if (not sort_value or sort_value == _CLASS_ID_SORT_VALUE) else sort_value
 
     with gr.Blocks(title="2D Class Viewer") as demo:
         gr.Markdown("## 2D Classification Viewer\nClick class averages or enter class numbers to select multiple classes.")
 
-        # State: now holds a *set* of selected class indices
+        # State: now holds a *set* of selected class indices (actual class_ids)
         selected_classes = gr.State(value=[])
         # State: tracks which class was most recently selected/clicked;
-        # this is the class whose particles are shown on the right.
+        # this is the class whose particles/templates are shown below/right.
         active_class = gr.State(value=None)
         # Cache the raw (un-outlined) gallery images/captions so we can
         # cheaply re-render outlines without recomputing the gallery itself.
-        raw_class_gallery = gr.State(value=data.class_average_gallery())
+        raw_class_gallery = gr.State(value=data.class_average_gallery(ref_label=None))
+        # Maps gallery position -> actual class_id for the *current* sort mode.
+        class_order = gr.State(value=data.display_order(ref_label=None))
 
         with gr.Row():
-            # ── Column 1 : class averages ──────────────────────────────────
+            # ── Column 1 : class averages (top) + particles (below) ────────
             with gr.Column(scale=1):
                 gr.Markdown("### Class averages")
+                class_sort_dropdown = gr.Dropdown(
+                    choices=_class_sort_dropdown_choices(),
+                    value=_CLASS_ID_SORT_VALUE,
+                    label="Sort classes by",
+                )
                 class_gallery = gr.Gallery(
-                    value=data.class_average_gallery(),
+                    value=data.class_average_gallery(ref_label=None),
                     columns=5,
                     height=600,
+                    object_fit="contain",
                     allow_preview=False,
-                    label="Classes",
+                    elem_id="class-gallery",
+                    #label="Classes",
+                    show_label=False,
                 )
                 # Text input to enter/edit selected classes manually
                 class_text_input = gr.Textbox(
@@ -55,8 +91,8 @@ def build_app(data: Classification2D, max_display: int = 500):
                 )
                 clear_btn = gr.Button("Clear selection", variant="secondary")
 
-            # ── Column 2 : particles for the most recently selected class ──
-            with gr.Column(scale=1):
+                gr.Markdown("---")
+
                 header = gr.Markdown("### Particles\n*Select one or more classes to begin.*")
                 with gr.Row():
                     sort_by = gr.Dropdown(
@@ -64,17 +100,46 @@ def build_app(data: Classification2D, max_display: int = 500):
                     )
                     descending = gr.Checkbox(value=False, label="Descending")
                 particle_gallery = gr.Gallery(
-                    columns=6,
+                    columns=5,
                     height=600,
                     allow_preview=True,
                     label="Particles",
                 )
 
-        # ── Column 3 : export panel ────────────────────────────────────────
-        gr.Markdown("---")
-        gr.Markdown("### Export")
-        with gr.Row():
+            # ── Column 2 : template matches/metadata (top) + export (below) ─
             with gr.Column(scale=1):
+                gr.Markdown("### Template matches & metadata")
+                with gr.Row():
+                    ref_volume_input = gr.Textbox(
+                        label="Reference volume path",
+                        placeholder="/path/to/reference.mrc",
+                    )
+                    ref_label_input = gr.Textbox(
+                        label="Label (optional)",
+                        placeholder="defaults to filename",
+                    )
+                with gr.Row():
+                    nrot_input = gr.Number(value=1000, precision=0, label="# rotations")
+                    max_shift_input = gr.Number(value=1, precision=0, minimum=0, label="Max shift (px)")
+                compare_btn = gr.Button("Compare to reference volume", variant="secondary")
+                reference_status = gr.Textbox(label="Status", interactive=False, lines=2)
+
+                gr.Markdown("**Best-matching projections (per reference)**")
+                template_gallery = gr.Gallery(
+                    columns=5,              # match class_gallery's columns so tiles are the same size
+                    height=220,             # only affects viewport height, not tile size
+                    object_fit="contain",   # match class_gallery's image scaling behavior
+                    allow_preview=True,
+                    elem_id="template-gallery",
+                    show_label=False,
+                )
+                template_md = gr.Markdown(
+                    "*Select a class to see its metadata and template matches.*"
+                )
+
+                gr.Markdown("---")
+
+                gr.Markdown("### Export")
                 particle_name_input = gr.Textbox(
                     label="Particle name", placeholder="Enter particle name"
                 )
@@ -85,11 +150,10 @@ def build_app(data: Classification2D, max_display: int = 500):
                     label="Session ID", placeholder="Enter session ID"
                 )
                 export_btn = gr.Button("Export", variant="primary")
-            with gr.Column(scale=1):
                 export_status = gr.Textbox(
                     label="Export status", interactive=False, lines=5
                 )
-
+                
         # ── helpers ────────────────────────────────────────────────────────
 
         def _classes_to_text(class_list: list[int]) -> str:
@@ -102,7 +166,7 @@ def build_app(data: Classification2D, max_display: int = 500):
             Invalid tokens are silently ignored.
             """
             valid: list[int] = []
-            n_classes = data.num_classes  # expected attribute on Classification2D
+            n_classes = data.n_classes
             for token in text.split(","):
                 token = token.strip()
                 if token == "":
@@ -115,28 +179,33 @@ def build_app(data: Classification2D, max_display: int = 500):
                     valid.append(idx)
             return sorted(set(valid))
 
-        def _render_class_gallery(raw_gallery, class_list: list[int]):
+        def _render_class_gallery(raw_gallery, order, class_list: list[int]):
             """
             Build the gallery list to display, outlining any tile whose
-            index is in class_list. `raw_gallery` is expected to be a list
-            of (image, caption) tuples or plain images, matching whatever
-            data.class_average_gallery() returns and whose order corresponds
-            to class indices 0..N-1.
+            *actual class_id* (via `order[position]`) is in class_list.
             """
             selected_set = set(class_list)
             rendered = []
-            for idx, item in enumerate(raw_gallery):
+            for pos, item in enumerate(raw_gallery):
                 # Support both (image, caption) tuples and bare images
                 if isinstance(item, (tuple, list)):
                     img, caption = item[0], item[1] if len(item) > 1 else None
                 else:
                     img, caption = item, None
 
-                if idx in selected_set:
+                actual_id = order[pos] if pos < len(order) else pos
+                if actual_id in selected_set:
                     img = _outline_image(img)
 
                 rendered.append((img, caption) if caption is not None else img)
             return rendered
+
+        def _rebuild_class_gallery(sort_value: str):
+            """Recompute (raw_gallery, order) for the given sort dropdown value."""
+            ref_label = _ref_label_from_sort_value(sort_value)
+            raw_gallery = data.class_average_gallery(ref_label=ref_label)
+            order = data.display_order(ref_label=ref_label)
+            return raw_gallery, order
 
         def render_particles(
             class_list: list[int],
@@ -148,8 +217,6 @@ def build_app(data: Classification2D, max_display: int = 500):
             if not class_list:
                 return "### Particles\n*Select one or more classes to begin.*", []
 
-            # Fall back to the last (highest-index) selected class if the
-            # active class isn't set or is no longer part of the selection.
             if active is None or active not in class_list:
                 active = sorted(class_list)[-1]
 
@@ -178,17 +245,44 @@ def build_app(data: Classification2D, max_display: int = 500):
             )
             return md, gallery_items
 
+        def render_templates(active: int | None):
+            """Return (gallery_items, markdown) of best-matching template
+            projections + metadata for the active class."""
+            if active is None:
+                return [], "*Select a class to see its metadata and template matches.*"
+
+            c = data.get_class(active)
+            gallery_items = [
+                (t.template_image, f"{ref}: {t.cc_value:.3f}")
+                for ref, t in c.templates.items()
+            ]
+            gallery_items = _pad_gallery(gallery_items, columns=5)
+
+            md_lines = [
+                f"**Class {c.class_id}**",
+                f"- Number of particles: {c.num_particles}",
+            ]
+            if c.templates:
+                md_lines.append("- CC scores by reference:")
+                for ref, t in c.templates.items():
+                    md_lines.append(f"  - `{ref}`: {t.cc_value:.3f}")
+            else:
+                md_lines.append("- No reference volumes compared yet.")
+            return gallery_items, "\n".join(md_lines)
+
         # ── callbacks ──────────────────────────────────────────────────────
 
         def on_class_select(
             evt: gr.SelectData,
             current_classes: list[int],
             raw_gallery,
+            order,
             sort_key: str,
             desc: bool,
         ):
             """Toggle a class on/off when its tile is clicked."""
-            class_idx: int = evt.index
+            pos: int = evt.index
+            class_idx = order[pos] if pos < len(order) else pos
             updated = list(current_classes)  # copy
 
             newly_selected = class_idx not in updated
@@ -200,24 +294,25 @@ def build_app(data: Classification2D, max_display: int = 500):
             updated = sorted(updated)
             text = _classes_to_text(updated)
 
-            # The clicked class becomes "active" if it was just selected.
-            # If it was just deselected, fall back to the last remaining
-            # selection (handled inside render_particles).
             new_active = class_idx if newly_selected else None
 
             md, gallery = render_particles(updated, new_active, sort_key, desc)
-            outlined_class_gallery = _render_class_gallery(raw_gallery, updated)
+            outlined_class_gallery = _render_class_gallery(raw_gallery, order, updated)
 
-            # Determine the actual active class used for rendering so we can
-            # persist it in state (mirrors the fallback logic above).
             if new_active is None or new_active not in updated:
                 new_active = sorted(updated)[-1] if updated else None
 
-            return updated, new_active, text, md, gallery, outlined_class_gallery
+            tmpl_gallery, tmpl_md = render_templates(new_active)
+
+            return (
+                updated, new_active, text, md, gallery, outlined_class_gallery,
+                tmpl_gallery, tmpl_md,
+            )
 
         def on_text_change(
             text: str,
             raw_gallery,
+            order,
             sort_key: str,
             desc: bool,
         ):
@@ -225,14 +320,16 @@ def build_app(data: Classification2D, max_display: int = 500):
             class_list = _text_to_classes(text)
             new_active = class_list[-1] if class_list else None
             md, gallery = render_particles(class_list, new_active, sort_key, desc)
-            outlined_class_gallery = _render_class_gallery(raw_gallery, class_list)
-            return class_list, new_active, md, gallery, outlined_class_gallery
+            outlined_class_gallery = _render_class_gallery(raw_gallery, order, class_list)
+            tmpl_gallery, tmpl_md = render_templates(new_active)
+            return class_list, new_active, md, gallery, outlined_class_gallery, tmpl_gallery, tmpl_md
 
-        def on_clear(raw_gallery, sort_key: str, desc: bool):
+        def on_clear(raw_gallery, order, sort_key: str, desc: bool):
             """Clear all selections."""
             md, gallery = render_particles([], None, sort_key, desc)
-            outlined_class_gallery = _render_class_gallery(raw_gallery, [])
-            return [], None, "", md, gallery, outlined_class_gallery
+            outlined_class_gallery = _render_class_gallery(raw_gallery, order, [])
+            tmpl_gallery, tmpl_md = render_templates(None)
+            return [], None, "", md, gallery, outlined_class_gallery, tmpl_gallery, tmpl_md
 
         def on_sort_change(
             class_list: list[int], active: int | None, sort_key: str, desc: bool
@@ -240,6 +337,61 @@ def build_app(data: Classification2D, max_display: int = 500):
             """Re-render particles when sort options change."""
             md, gallery = render_particles(class_list, active, sort_key, desc)
             return md, gallery
+
+        def on_class_sort_mode_change(sort_value: str, selected_list: list[int]):
+            """Rebuild the class-average gallery/order using the newly
+            selected sort mode (class_id ascending, or CC descending for a
+            specific reference), preserving outlines for selected classes."""
+            raw_gallery, order = _rebuild_class_gallery(sort_value)
+            outlined = _render_class_gallery(raw_gallery, order, selected_list)
+            return raw_gallery, order, outlined
+
+        def on_compare_to_reference(
+            ref_path: str,
+            ref_label: str,
+            nrot,
+            max_shift,
+            selected_list: list[int],
+            active: int | None,
+            sort_value: str,
+        ):
+            """Run compare_to_template against a newly supplied reference volume,
+            then refresh the sort-dropdown choices, the class gallery (using
+            whatever sort mode is currently selected), and the template panel
+            for the currently active class."""
+            ref_path = (ref_path or "").strip()
+            if not ref_path:
+                return (
+                    gr.update(), gr.update(), gr.update(), gr.update(),
+                    gr.update(), gr.update(),
+                    "⚠️  Please provide a path to a reference volume.",
+                )
+
+            label = (ref_label or "").strip() or None
+            try:
+                data.compare_to_template(
+                    ref_path,
+                    nrot=int(nrot) if nrot else 1000,
+                    max_shift=int(max_shift) if max_shift else 1,
+                    ref_label=label,
+                )
+            except Exception as e:
+                return (
+                    gr.update(), gr.update(), gr.update(), gr.update(),
+                    gr.update(), gr.update(),
+                    f"❌  Error comparing to reference volume: {e}",
+                )
+
+            raw_gallery, order = _rebuild_class_gallery(sort_value)
+            outlined_class_gallery = _render_class_gallery(raw_gallery, order, selected_list)
+            tmpl_gallery, tmpl_md = render_templates(active)
+            sort_dropdown_update = gr.update(choices=_class_sort_dropdown_choices(), value=sort_value)
+
+            status = f"✅  Compared classes against reference volume:\n{ref_path}"
+            return (
+                raw_gallery, order, outlined_class_gallery, sort_dropdown_update,
+                tmpl_gallery, tmpl_md, status,
+            )
 
         def on_export(
             class_list: list[int],
@@ -282,20 +434,29 @@ def build_app(data: Classification2D, max_display: int = 500):
 
         class_gallery.select(
             on_class_select,
-            inputs=[selected_classes, raw_class_gallery, sort_by, descending],
-            outputs=[selected_classes, active_class, class_text_input, header, particle_gallery, class_gallery],
+            inputs=[selected_classes, raw_class_gallery, class_order, sort_by, descending],
+            outputs=[
+                selected_classes, active_class, class_text_input, header,
+                particle_gallery, class_gallery, template_gallery, template_md,
+            ],
         )
 
         class_text_input.submit(
             on_text_change,
-            inputs=[class_text_input, raw_class_gallery, sort_by, descending],
-            outputs=[selected_classes, active_class, header, particle_gallery, class_gallery],
+            inputs=[class_text_input, raw_class_gallery, class_order, sort_by, descending],
+            outputs=[
+                selected_classes, active_class, header, particle_gallery,
+                class_gallery, template_gallery, template_md,
+            ],
         )
 
         clear_btn.click(
             on_clear,
-            inputs=[raw_class_gallery, sort_by, descending],
-            outputs=[selected_classes, active_class, class_text_input, header, particle_gallery, class_gallery],
+            inputs=[raw_class_gallery, class_order, sort_by, descending],
+            outputs=[
+                selected_classes, active_class, class_text_input, header,
+                particle_gallery, class_gallery, template_gallery, template_md,
+            ],
         )
 
         for ctrl in (sort_by, descending):
@@ -304,6 +465,24 @@ def build_app(data: Classification2D, max_display: int = 500):
                 inputs=[selected_classes, active_class, sort_by, descending],
                 outputs=[header, particle_gallery],
             )
+
+        class_sort_dropdown.change(
+            on_class_sort_mode_change,
+            inputs=[class_sort_dropdown, selected_classes],
+            outputs=[raw_class_gallery, class_order, class_gallery],
+        )
+
+        compare_btn.click(
+            on_compare_to_reference,
+            inputs=[
+                ref_volume_input, ref_label_input, nrot_input, max_shift_input,
+                selected_classes, active_class, class_sort_dropdown,
+            ],
+            outputs=[
+                raw_class_gallery, class_order, class_gallery, class_sort_dropdown,
+                template_gallery, template_md, reference_status,
+            ],
+        )
 
         export_btn.click(
             on_export,
