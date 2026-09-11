@@ -62,12 +62,8 @@ def geodesic_distance_SO3_euler(e1: np.ndarray, e2: np.ndarray, in_degrees: bool
     -------
     geodesic distance between two Euler angles
     """
-    order = "xyz"
-    MATRIX_TRANSFORM = {"xyz": lambda x: x, "zyx": np.flip}
-    matrix_transform = MATRIX_TRANSFORM[order]
-    
-    R1 = matrix_transform(Rotation.from_euler(angles=e1, seq="ZYZ", degrees=True).inv().as_matrix())
-    R2 = matrix_transform(Rotation.from_euler(angles=e2, seq="ZYZ", degrees=True).inv().as_matrix())
+    R1 = Rotation.from_euler(angles=e1, seq="ZYZ", degrees=True).inv().as_matrix()
+    R2 = Rotation.from_euler(angles=e2, seq="ZYZ", degrees=True).inv().as_matrix()
     return geodesic_distance_SO3_matrix(R1, R2, in_degrees=in_degrees)
 
 
@@ -84,17 +80,10 @@ def euler_to_matrix_batch(eulers: np.ndarray) -> np.ndarray:
     -------
     rotation matrices of shape (N, 3, 3)
     """
-    order = "xyz"
-    MATRIX_TRANSFORM = {
-        "xyz": lambda x: x,
-        # flip rows and columns (last two dims only)
-        "zyx": lambda x: np.flip(x, axis=(-2, -1)),
-    }
-    matrix_transform = MATRIX_TRANSFORM[order]
-    return matrix_transform(Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix())
+    return Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix()
 
 
-def geodesic_distance_so3_matrix_batch(R1, R2, eps=1e-7, in_degrees: bool=True):
+def geodesic_distance_SO3_matrix_batch(R1, R2, eps=1e-7, in_degrees: bool=True):
     """
     Parallel geodesic distance between rotation matrices on SO(3).
 
@@ -145,7 +134,7 @@ def geodesic_distance_SO3_euler_batch(e1: np.ndarray, e2: np.ndarray, in_degrees
     """
     R1 = euler_to_matrix_batch(e1)
     R2 = euler_to_matrix_batch(e2)
-    return geodesic_distance_so3_matrix_batch(R1, R2, in_degrees=in_degrees)
+    return geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees=in_degrees)
 
 
 def geodesic_midpoint_pairs(R1, R2):
