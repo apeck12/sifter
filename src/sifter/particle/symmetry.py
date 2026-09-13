@@ -74,3 +74,79 @@ def reduce_to_asymmetric_unit(euler, sym_ops, sym):
     else:
         raise NotImplementedError("Only Dn and Cn symmetries are implemented")
     return best
+
+
+def _sample_random_eulers(n, rng):
+    """
+    Sample n uniformly random rotations and express them as ZYZ Euler
+    angles using the same convention as the rest of this module (i.e.
+    Rotation.from_euler('ZYZ', euler).inv().as_matrix() reproduces the
+    sampled orientation).
+
+    Parameters
+    ----------
+    n: int, number of orientations to sample
+    rng: np.random.Generator, source of randomness
+
+    Returns
+    -------
+    array of shape (n, 3) of Euler angles in degrees
+    """
+    random_rots = Rotation.random(n, random_state=rng)
+    return random_rots.inv().as_euler('ZYZ', degrees=True)
+
+
+def random_orientations_asymmetric_unit(
+    n: int,
+    sym: str,
+    sym_file: str = None,
+    sym_ops: list = None,
+    as_matrix: bool = False,
+    seed=None,
+):
+    """
+    Generate n random orientations confined to the asymmetric unit of a
+    given point group symmetry.
+
+    Parameters
+    ----------
+    n: int
+        Number of random orientations to generate.
+    sym: str
+        Symmetry group, e.g. 'C4' or 'D2'. Passed through to
+        reduce_to_asymmetric_unit to select the correct scoring function.
+    sym_file: str, optional
+        Path to the mock starfile (from relion_particle_symmetry_expand)
+        used to compute the symmetry operators for `sym`. Required if
+        `sym_ops` is not provided directly.
+    sym_ops: list, optional
+        Precomputed symmetry operators (as returned by generate_sym_ops).
+        If provided, `sym_file` is ignored -- useful to avoid recomputing
+        the operator set when generating orientations for many particles
+        of the same symmetry.
+    as_matrix: bool, default False
+        If True, return orientations as (n, 3, 3) rotation matrices.
+        Otherwise return (n, 3) Euler angles in Relion ZYZ convention.
+    seed: int, np.random.Generator, or None
+        Seed/generator for reproducibility.
+
+    Returns
+    -------
+    array of shape (n, 3) of Euler angles, or (n, 3, 3) rotation matrices
+    if as_matrix=True, all confined to the asymmetric unit of `sym`.
+    """
+    if sym_ops is None:
+        if sym_file is None:
+            raise ValueError("Either sym_ops or sym_file must be provided.")
+        sym_ops = generate_sym_ops(sym_file)
+
+    rng = np.random.default_rng(seed)
+    random_eulers = _sample_random_eulers(n, rng)
+
+    reduced = np.zeros((n, 3))
+    for i in range(n):
+        reduced[i] = reduce_to_asymmetric_unit(random_eulers[i], sym_ops, sym)
+
+    if as_matrix:
+        return Rotation.from_euler('ZYZ', reduced, degrees=True).inv().as_matrix()
+    return reduced
