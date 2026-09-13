@@ -6,7 +6,7 @@ from sifter.particle.rotation import (
     geodesic_distance_SO3_euler,
     rodrigues_rotation,
     geodesic_distance_SO3_euler_batch,
-    geodesic_distance_so3_matrix_batch,
+    geodesic_distance_SO3_matrix_batch,
     geodesic_midpoint_pairs,
 )
 
@@ -46,14 +46,14 @@ def test_geodesic_distance_SO3_euler_randomy():
     e2 = [0.0, theta, 0.0]
     assert np.isclose(theta, geodesic_distance_SO3_euler(e1, e2))
 
-def test_geodesic_distance_so3_matrix_batch():
+def test_geodesic_distance_SO3_matrix_batch():
     """
     Test the batched version of geodesic distance calculation from matrices.
     """
     R1 = R.random(3).as_matrix()
     R2 = R.random(3).as_matrix()
     ref = np.array([geodesic_distance_SO3_matrix(R1[i], R2[i]) for i in range(3)])
-    test = geodesic_distance_so3_matrix_batch(R1, R2)
+    test = geodesic_distance_SO3_matrix_batch(R1, R2)
     assert np.allclose(test, ref)
 
 def test_geodesic_distance_so3_euler_batch():

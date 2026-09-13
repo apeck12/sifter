@@ -64,7 +64,7 @@ def reliability_from_multiple(dfs: dict) -> pd.DataFrame:
     # compute orientation difference between each run and average orientation per-particle
     Ri = {i: rotation.euler_to_matrix_batch(dfs[i][['rot','tilt','psi']].values) for i in dfs.keys()}
     ravg = np.array([Rotation.from_matrix([Ri[i][entry] for i in Ri.keys()]).mean().as_matrix() for entry in range(len(Ri[list(Ri.keys())[0]]))])
-    rdist = np.array([rotation.geodesic_distance_so3_matrix_batch(Ri[i], ravg) for i in Ri.keys()])
+    rdist = np.array([rotation.geodesic_distance_SO3_matrix_batch(Ri[i], ravg) for i in Ri.keys()])
     rdelta_mean, rdelta_std = np.mean(rdist, axis=0), np.std(rdist, axis=0)
     eavg = Rotation.from_matrix(ravg).inv().as_euler('ZYZ',degrees=True)
 

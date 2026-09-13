@@ -52,7 +52,7 @@ sifter = "sifter.cli:main"
 
 # Keep the hatch.version config so release-please can update both files
 [tool.hatch.version]
-path = "src/denoiset/__init__.py"
+path = "src/sifter/__init__.py"
 pattern = "__version__ = ['\"](?P<version>[^'\"]*)['\"]"
 
 [tool.hatch.metadata]
@@ -60,6 +60,12 @@ allow-direct-references = true
 dependency-overrides = [
     "numpy>=2"
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sifter"]
+ 
+[tool.hatch.build.targets.wheel.force-include]
+"src/sifter/particle/data" = "sifter/particle/data"
 
 [project.urls]
 Homepage = "https://github.com/apeck12/sifter"
