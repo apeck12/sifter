@@ -343,3 +343,16 @@ def batch_rotate_grid_sample_chunked(
     if reduce_fn is not None:
         return running
     return torch.cat(results, dim=0)
+
+
+def xyz_matrices_to_zyx(matrices: torch.Tensor) -> torch.Tensor:
+    """
+    Convert (M, 3, 3) rotation matrices from (X, Y, Z) row/column order
+    (RELION/scipy convention) to (Z, Y, X) order, matching MRC volumes
+    loaded with (Z, Y, X) axis ordering.
+
+    This is a similarity transform by the reversal permutation P
+    (which swaps axis 0 and 2, fixes axis 1): M_zyx = P @ M_xyz @ P.
+    Equivalent to reversing both the row and column axes.
+    """
+    return matrices.flip(dims=(-2, -1))
