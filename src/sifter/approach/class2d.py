@@ -135,6 +135,16 @@ def radial_average(
     return radii, profile
 
 
+def verify_mask_exceeds_search(mask:torch.Tensor, max_width:int, mask_zero_tol: float=1e-6):
+    """
+    Confirm that the outer region of the mask (zero-valued pixels)
+    is large enough to accommodate the translational search range.
+    """
+    x, y = class2d_helpers.radial_average(mask)
+    outer_radius = (y < mask_zero_tol).sum().item()
+    return outer_radius > max_width
+
+
 def estimate_density_threshold(
     volume: torch.Tensor,
     n_sigma_background: float = 5.0,
