@@ -577,9 +577,10 @@ def masked_ncc_max_shift(
 
     Returns
     -------
-    best_score : (N, M)
+    best_score : (N, M)            scores for image-template pairs at best shift
+                                   sole return unless return_shifts is True
     best_idx   : (N,)              index of highest-scoring template per image
-    best_dy, best_dx : (N, M),     only if return_shifts=True
+    best_dy, best_dx : (N, M),     best shifts for each image-template pair
     """
     H, W = mask.shape
     N, M = images.shape[0], templates.shape[0]
@@ -630,11 +631,10 @@ def masked_ncc_max_shift(
             best_dy = torch.where(improved, torch.full_like(best_dy, dy), best_dy)
             best_dx = torch.where(improved, torch.full_like(best_dx, dx), best_dx)
 
-    best_idx = best_score.argmax(dim=1)
-
     if return_shifts:
+        best_idx = best_score.argmax(dim=1)
         return best_score, best_idx, best_dy, best_dx
-    return best_score, best_idx
+    return best_score
 
 
 def fourier_ring_correlation(
@@ -646,7 +646,7 @@ def fourier_ring_correlation(
     pixel_size: float = 1.0,
     frc_threshold: float = 0.143,
     min_consecutive_below: int = 1,
-    return_shifts: bool = False,
+    return_shifts_and_curves: bool = False,
     precomputed_shifts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     """
@@ -659,11 +659,12 @@ def fourier_ring_correlation(
 
     Returns
     -------
-    frc_curves     : (N, M, n_bins)
-    freqs          : (n_bins,)   spatial frequency (1/pixel_size units), capped at Nyquist
     crossing_freqs : (N, M)      resolution (in freq units) at which each curve crosses frc_threshold
+                                 sole return unless return_shifts_and_curves is True
+    frc_curves     : (N, M, n_bins) FRC curves for each image-template pair
+    freqs          : (n_bins,)   spatial frequency (1/pixel_size units), capped at Nyquist
     best_idx       : (N,)        template index with the highest crossing frequency (best resolution)
-    shifts         : (N, 2), only if return_shifts=True
+    shifts         : (N, 2)
     """
     N, H, W = images.shape
     device = images.device
@@ -698,11 +699,12 @@ def fourier_ring_correlation(
     )
     best_idx = crossing_freqs.argmax(dim=1)
 
-    if return_shifts:
+    if return_shifts_and_curves:
+        best_idx = crossing_freqs.argmax(dim=1)
         shifts = torch.stack([_gather_best(best_dy, best_idx),
                                _gather_best(best_dx, best_idx)], dim=1)
-        return frc_curves, freqs, crossing_freqs, best_idx, shifts
-    return frc_curves, freqs, crossing_freqs, best_idx
+        return crossing_freqs, frc_curves, freqs, best_idx, shifts
+    return crossing_freqs
 
 
 def differential_phase_residual(
@@ -714,7 +716,7 @@ def differential_phase_residual(
     pixel_size: float = 1.0,
     dpr_threshold: float = 0.91,
     min_consecutive_above: int = 1,
-    return_shifts: bool = False,
+    return_shifts_and_curves: bool = False,
     precomputed_shifts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     """
@@ -735,12 +737,14 @@ def differential_phase_residual(
 
     Returns
     -------
+    crossing_freqs : (N, M)   frequency at which each curve rises above dpr_threshold 
+                              sole return unless return_shifts_and_curves is True
     dpr_curves     : (N, M, n_bins)
     freqs          : (n_bins,)
     crossing_freqs : (N, M)   frequency at which each curve rises above dpr_threshold
     best_idx       : (N,)     template index with the highest crossing frequency
                               (i.e. phase agreement persists furthest)
-    shifts         : (N, 2), only if return_shifts=True
+    shifts         : (N, 2)
     """
     N, H, W = images.shape
     device = images.device
@@ -774,10 +778,10 @@ def differential_phase_residual(
         dpr_curves, freqs, threshold=dpr_threshold,
         min_consecutive_above=min_consecutive_above,
     )
-    best_idx = crossing_freqs.argmax(dim=1)   # higher crossing frequency = better match
 
-    if return_shifts:
+    if return_shifts_and_curves:
+        best_idx = crossing_freqs.argmax(dim=1)   # higher crossing frequency = better match
         shifts = torch.stack([_gather_best(best_dy, best_idx),
                                _gather_best(best_dx, best_idx)], dim=1)
-        return dpr_curves, freqs, crossing_freqs, best_idx, shifts
-    return dpr_curves, freqs, crossing_freqs, best_idx
+        return crossing_freqs, dpr_curves, freqs, best_idx, shifts
+    return crossing_freqs

@@ -24,6 +24,7 @@ def generate_sym_ops(sym_file: str) -> list:
         sym_particles.rlnAnglePsi.values]).T
     return Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix()
 
+
 def score_Cn(n):
     """
     Scoring function for Cn symmetry operators.
@@ -33,6 +34,7 @@ def score_Cn(n):
         r, t, p = c
         return (0 if 0 <= r < period else 1, r)
     return _score
+
 
 def score_Dn(n):
     """
@@ -46,9 +48,33 @@ def score_Dn(n):
         return (tilt_penalty, rot_penalty, t, r)
     return _score
 
+
+def _reduce_In(candidates, tilt_cluster_tol=1e-3):
+    """
+    Select the icosahedral asymmetric-unit representative.
+
+    Rather than rounding to a fixed decimal grid (which can suffer from
+    boundary artifacts when a candidate's true tilt happens to sit close
+    to a rounding threshold), cluster candidates *relative to* the
+    observed minimum tilt for this specific orbit, then break ties by
+    minimal rot (mod 360). This is robust to the ~1e-5 deg noise coming
+    from the finite precision of `sym_ops`, without introducing any
+    absolute-grid boundary sensitivity.
+
+    This should generalize directly to tetrahedral (T) and octahedral
+    (0) symmetry groups for future implementation.
+    """
+    tilt = candidates[:, 1]
+    t_min = tilt.min()
+    tied = tilt <= t_min + tilt_cluster_tol
+    rot_mod = candidates[tied, 0] % 360.0
+    best_local = np.argmin(rot_mod)
+    return candidates[tied][best_local]
+
+
 def reduce_to_asymmetric_unit(euler, sym_ops, sym):
     """
-    Reduce a set of Euler angles to the asymmetric unti based on the
+    Reduce a set of Euler angles to the asymmetric unit based on the
     provided symmetry.
     
     Parameters
@@ -71,6 +97,11 @@ def reduce_to_asymmetric_unit(euler, sym_ops, sym):
         best = min(candidates, key=score_Dn(int(sym[1])))
     elif sym[0] == "C":
         best = min(candidates, key=score_Cn(int(sym[1])))
+    elif sym[0] == "I":
+        # I1, I2, I3, I4, ... : the trailing digit only encodes *which*
+        # Relion convention (axis alignment) was used to build sym_ops,
+        # not a rotation order, so it is not passed to score_In.
+        best = _reduce_In(candidates)
     else:
         raise NotImplementedError("Only Dn and Cn symmetries are implemented")
     return best
