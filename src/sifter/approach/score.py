@@ -1,5 +1,6 @@
 import torch
 import torch.fft as tfft
+import torch.nn.functional as tfn
 from typing import Optional, Tuple, Union
 from sifter.approach.class2d import verify_mask_exceeds_search
 
@@ -281,6 +282,127 @@ def _dpr_crossing_frequency(
     f_cross = torch.where(never_crosses, freqs[-1].expand_as(f_cross), f_cross)
     f_cross = torch.where(at_dc, freqs[0].expand_as(f_cross), f_cross)
     return f_cross
+
+
+def _separable_window_filter(x: torch.Tensor, kernel_1d: torch.Tensor) -> torch.Tensor:
+    """
+    Apply a separable 2D sliding-window filter to a batch of images via two
+    1D convolutions.
+
+    Parameters
+    ----------
+    x : (B, H, W) tensor.
+    kernel_1d : (win_size,) tensor, already normalized to sum to 1; win_size
+        must be odd so the zero padding is symmetric.
+
+    Returns
+    -------
+    (B, H, W) tensor. The border is zero-padded, so windows within
+    win_size // 2 of the edge are contaminated; callers must restrict
+    themselves to the fully-supported region (see `_window_valid_region`).
+    """
+    B, H, W = x.shape
+    w = kernel_1d.numel()
+    p = w // 2
+    k = kernel_1d.to(dtype=x.dtype, device=x.device)
+    out = tfn.conv2d(x.reshape(B, 1, H, W), k.view(1, 1, w, 1), padding=(p, 0))
+    out = tfn.conv2d(out, k.view(1, 1, 1, w), padding=(0, p))
+    return out.reshape(B, H, W)
+
+
+def _ssim_window(
+    win_size: int,
+    gaussian_sigma: Optional[float],
+    device,
+    dtype,
+) -> Tuple[torch.Tensor, float]:
+    """
+    Build the 1D separable SSIM sliding window and its covariance
+    normalization factor.
+
+    `gaussian_sigma=None` gives a uniform (box) window of `win_size`, with
+    the usual unbiased NP/(NP-1) covariance correction (NP = win_size**2).
+    A float gives a truncated Gaussian window (the original Wang et al.
+    formulation uses win_size=11, sigma=1.5), for which the weights already
+    act as a normalized kernel and no correction is applied -- matching
+    skimage's `gaussian_weights=True` behavior.
+    """
+    if win_size % 2 == 0 or win_size < 3:
+        raise ValueError(f"win_size must be an odd integer >= 3, got {win_size}.")
+
+    if gaussian_sigma is None:
+        kernel = torch.full((win_size,), 1.0 / win_size, device=device, dtype=dtype)
+        np_pix = float(win_size ** 2)
+        cov_norm = np_pix / (np_pix - 1.0)
+    else:
+        offsets = torch.arange(win_size, device=device, dtype=dtype) - win_size // 2
+        kernel = torch.exp(-0.5 * (offsets / gaussian_sigma) ** 2)
+        kernel = kernel / kernel.sum()
+        cov_norm = 1.0
+
+    return kernel, cov_norm
+
+
+def _window_valid_region(support: torch.Tensor, win_size: int) -> torch.Tensor:
+    """
+    Pixels whose entire win_size x win_size neighborhood lies inside
+    `support` (a bool (H, W) mask) *and* inside the image.
+
+    Because the box filter is zero-padded, windows overhanging the image
+    border also fail the test, so the returned region is exactly the set of
+    positions where local SSIM statistics are computed from real, unmasked
+    data only.
+    """
+    support_f = support.to(torch.float32)
+    box = torch.full((win_size,), 1.0 / win_size, device=support.device, dtype=torch.float32)
+    frac = _separable_window_filter(support_f.unsqueeze(0), box).squeeze(0)
+    return frac >= 1.0 - 1e-5
+
+
+def _normalize_in_support(
+    x: torch.Tensor,
+    support: torch.Tensor,
+    n_support: torch.Tensor,
+    mode: str,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """
+    Put `x` (already zeroed outside `support`) on a common dynamic range,
+    using statistics gathered only from inside the support region.
+
+    Parameters
+    ----------
+    x : (..., H, W) tensor; every leading batch element is normalized
+        independently.
+    support : (H, W) bool mask of pixels that carry signal.
+    n_support : 0-d tensor, `support.sum()`.
+    mode : "zscore" -- zero mean / unit standard deviation inside the
+        support (robust, keeps the SSIM contrast and structure terms
+        meaningful, but the resulting range is only nominally +-3);
+        "minmax" -- affinely rescaled so the support spans [0, 1] exactly
+        (matches the textbook L=1 convention, but two outlier pixels set
+        the range).
+
+    Returns
+    -------
+    Tensor of the same shape, re-zeroed outside the support.
+    """
+    dims = (-2, -1)
+    support_f = support.to(x.dtype)
+
+    if mode == "zscore":
+        mu = x.sum(dims, keepdim=True) / n_support
+        var = (x ** 2).sum(dims, keepdim=True) / n_support - mu ** 2
+        out = (x - mu) / torch.sqrt(var.clamp(min=eps))
+    elif mode == "minmax":
+        big = torch.finfo(x.dtype).max
+        lo = torch.where(support, x, torch.full_like(x, big)).amin(dims, keepdim=True)
+        hi = torch.where(support, x, torch.full_like(x, -big)).amax(dims, keepdim=True)
+        out = (x - lo) / (hi - lo).clamp(min=eps)
+    else:
+        raise ValueError(f"normalization must be 'zscore' or 'minmax', got {mode!r}.")
+
+    return out * support_f
 
 
 # --------------------------------------------------------------------------
@@ -590,7 +712,7 @@ def masked_ncc_max_shift(
     best_dy = torch.zeros((N, M), dtype=torch.long, device=device)
     best_dx = torch.zeros((N, M), dtype=torch.long, device=device)
 
-    if not verify_mask_exceeds_search:
+    if not verify_mask_exceeds_search(mask, max_shift):
         print("Warning: Mask may be clipped during translational search")
 
     for dy in range(-max_shift, max_shift + 1):
@@ -669,12 +791,12 @@ def fourier_ring_correlation(
     N, H, W = images.shape
     device = images.device
 
-    if not verify_mask_exceeds_search:
-        print("Warning: Mask may be clipped during translational search")
-    
     if precomputed_shifts is None:
+        # masked_ncc_max_shift issues the mask/search-range warning itself
         _, _, best_dy, best_dx = masked_ncc_max_shift(images, templates, mask, max_shift, return_shifts=True)
     else:
+        if not verify_mask_exceeds_search(mask, max_shift):
+            print("Warning: Mask may be clipped during translational search")
         best_dy, best_dx = precomputed_shifts
 
     aligned = _align_images_to_pairs(images, best_dy, best_dx, mask)   # (N,M,H,W)
@@ -749,12 +871,12 @@ def differential_phase_residual(
     N, H, W = images.shape
     device = images.device
 
-    if not verify_mask_exceeds_search:
-        print("Warning: Mask may be clipped during translational search")
-
     if precomputed_shifts is None:
+        # masked_ncc_max_shift issues the mask/search-range warning itself
         _, _, best_dy, best_dx = masked_ncc_max_shift(images, templates, mask, max_shift, return_shifts=True)
     else:
+        if not verify_mask_exceeds_search(mask, max_shift):
+            print("Warning: Mask may be clipped during translational search")
         best_dy, best_dx = precomputed_shifts
 
     aligned = _align_images_to_pairs(images, best_dy, best_dx, mask)
@@ -785,3 +907,190 @@ def differential_phase_residual(
                                _gather_best(best_dx, best_idx)], dim=1)
         return crossing_freqs, dpr_curves, freqs, best_idx, shifts
     return crossing_freqs
+
+
+def structural_similarity(
+    images: torch.Tensor,      # (N, H, W)
+    templates: torch.Tensor,   # (M, H, W)
+    mask: torch.Tensor,        # (H, W)
+    max_shift: int,
+    win_size: int = 7,
+    gaussian_sigma: Optional[float] = None,
+    normalization: str = "zscore",
+    data_range: Optional[float] = None,
+    k1: float = 0.01,
+    k2: float = 0.03,
+    mask_threshold: float = 0.5,
+    template_chunk: Optional[int] = None,
+    return_shifts_and_local_maps: bool = False,
+    precomputed_shifts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+):
+    """
+    Mean structural similarity index (SSIM) between every image and every
+    template, at the shift that maximizes the masked NCC.
+
+    Shifts come from `masked_ncc_max_shift` (same convention,
+    template(y, x) ~= image(y + dy, x + dx)) so the alignment is identical
+    to `fourier_ring_correlation` / `differential_phase_residual` and can be
+    shared via `precomputed_shifts`.
+
+    Unlike the correlation-based scores in this module, SSIM is *not*
+    invariant to the dynamic range of its inputs: its stabilizing constants
+    C1 = (k1 * L)^2 and C2 = (k2 * L)^2 are defined relative to a data range
+    L, and 2D class averages and reference projections generally have
+    completely different scales. Both are therefore renormalized here (see
+    `normalization`) using statistics taken only from inside the mask, and
+    `data_range` refers to that *post-normalization* range. Two further
+    consequences of that choice: the score is invariant to any affine
+    rescaling of either input (so it cannot be gamed by scaling), but it is
+    *not* invariant to contrast inversion -- a template whose density
+    polarity is flipped relative to the class averages will score near zero
+    or negative, so make sure polarity matches before calling this.
+
+    The mask is used as a hard region selector (`mask > mask_threshold`),
+    not as a multiplicative weight: multiplying by a soft falloff would
+    suppress local contrast near the mask edge and depress SSIM there for
+    reasons that have nothing to do with the template. The reported score is
+    the mean of the local SSIM map over the pixels whose entire sliding
+    window lies inside that region (an erosion of the support by
+    win_size // 2), so no window ever mixes masked and unmasked pixels.
+
+    Caveat on interpreting the mean: unlike an FRC/DPR crossing frequency,
+    a mean SSIM is diluted by however much featureless solvent the mask
+    encloses -- windows sitting on flat background compare noise to noise
+    and score near 0 (or near 1 if C2 dominates), regardless of how well the
+    particle itself matches. In practice this means absolute values are only
+    comparable between pairs that share a mask and a similar particle
+    footprint, and that templates whose projection is more compact (or sits
+    further from the mask center) are penalized relative to ones that fill
+    the mask. A mask cut close to the particle, and `sim_maps` for a
+    localized look at where a template agrees, both mitigate this.
+
+    Parameters
+    ----------
+    images : (N, H, W) input images (e.g. Relion 2D class averages).
+    templates : (M, H, W) candidate templates (e.g. projections).
+    mask : (H, W) shared soft/hard mask in the common box frame.
+    max_shift : maximum absolute integer shift (pixels) searched in y and x;
+        ignored if `precomputed_shifts` is given.
+    win_size : odd side length (pixels) of the sliding window. Small windows
+        (5-7) reward fine detail and punish small residual misalignments;
+        large windows (11-15) measure coarser envelope/shape agreement but
+        erode more of the scored region away from the mask edge.
+    gaussian_sigma : None (default) for a uniform box window; a float for a
+        Gaussian window of that sigma (Wang et al. use win_size=11,
+        sigma=1.5), which avoids the blocky artifacts of a box window.
+    normalization : "zscore" (default) or "minmax"; see
+        `_normalize_in_support`. Images are normalized per image-template
+        pair (the shift changes which pixels fall inside the mask) and
+        templates once each.
+    data_range : L in the C1/C2 definitions, in post-normalization units.
+        Defaults to 6.0 for "zscore" (a nominal +-3 sigma span) and 1.0 for
+        "minmax". Larger L means larger stabilizers, i.e. flat low-variance
+        regions are scored as "similar" more readily.
+    k1, k2 : standard SSIM constants (0.01, 0.03).
+    mask_threshold : mask value above which a pixel counts as inside the
+        support.
+    template_chunk : if set, templates are processed in blocks of this many
+        at a time. SSIM needs several (N, chunk, H, W) intermediates, so
+        this bounds peak memory for large template banks at no cost in the
+        result.
+    return_shifts_and_local_maps : if True, also return the per-pair local
+        SSIM maps, the best template index, and the shifts of the winning
+        template.
+
+    Returns
+    -------
+    mssim     : (N, M)         mean SSIM inside the (eroded) mask region;
+                               higher is better, 1.0 is identical.
+                               Sole return unless return_shifts_and_local_maps.
+    sim_maps  : (N, M, H, W)   local SSIM maps, zeroed outside the scored region
+    best_idx  : (N,)           index of the highest-scoring template per image
+    shifts    : (N, 2)         (dy, dx) of each image's best-scoring template
+    """
+    N, H, W = images.shape
+    M = templates.shape[0]
+    device, dtype = images.device, images.dtype
+
+    # Validate up front, before the (expensive) shift search.
+    if win_size % 2 == 0 or win_size < 3:
+        raise ValueError(f"win_size must be an odd integer >= 3, got {win_size}.")
+    if normalization not in ("zscore", "minmax"):
+        raise ValueError(f"normalization must be 'zscore' or 'minmax', got {normalization!r}.")
+
+    support = mask > mask_threshold                    # (H, W) bool
+    support_f = support.to(dtype)
+    n_support = support_f.sum()
+    if n_support == 0:
+        raise ValueError(f"No mask pixel exceeds mask_threshold={mask_threshold}.")
+
+    valid = _window_valid_region(support, win_size)    # (H, W) bool
+    n_valid = valid.sum()
+    if n_valid == 0:
+        raise ValueError(
+            f"win_size={win_size} leaves no pixel whose window lies entirely "
+            f"inside the mask; use a smaller window or a larger mask."
+        )
+    valid_f = valid.to(dtype)
+
+    kernel, cov_norm = _ssim_window(win_size, gaussian_sigma, device, dtype)
+
+    if precomputed_shifts is None:
+        # masked_ncc_max_shift issues the mask/search-range warning itself
+        _, _, best_dy, best_dx = masked_ncc_max_shift(
+            images, templates, mask, max_shift, return_shifts=True
+        )
+    else:
+        if not verify_mask_exceeds_search(mask, max_shift):
+            print("Warning: Mask may be clipped during translational search")
+        best_dy, best_dx = precomputed_shifts
+
+    if data_range is None:
+        data_range = 6.0 if normalization == "zscore" else 1.0
+    C1 = (k1 * data_range) ** 2
+    C2 = (k2 * data_range) ** 2
+
+    # Template statistics don't depend on the image, so compute them once.
+    tmpl = _normalize_in_support(templates * support_f, support, n_support, normalization)
+    uy_all = _separable_window_filter(tmpl, kernel)                       # (M, H, W)
+    vy_all = cov_norm * (_separable_window_filter(tmpl ** 2, kernel) - uy_all ** 2)
+
+    chunk = M if template_chunk is None else max(1, int(template_chunk))
+    mssim = images.new_empty((N, M))
+    sim_maps = images.new_empty((N, M, H, W)) if return_shifts_and_local_maps else None
+
+    for start in range(0, M, chunk):
+        stop = min(start + chunk, M)
+        m = stop - start
+
+        # (N, m, H, W); zeroed outside the support and outside the shifted frame
+        x = _align_images_to_pairs(images, best_dy[:, start:stop], best_dx[:, start:stop], support_f)
+        x = _normalize_in_support(x, support, n_support, normalization)
+
+        x_flat = x.reshape(N * m, H, W)
+        xy_flat = (x * tmpl[start:stop]).reshape(N * m, H, W)   # (m,H,W) broadcasts over N
+
+        ux = _separable_window_filter(x_flat, kernel).reshape(N, m, H, W)
+        uxx = _separable_window_filter(x_flat ** 2, kernel).reshape(N, m, H, W)
+        uxy = _separable_window_filter(xy_flat, kernel).reshape(N, m, H, W)
+
+        uy = uy_all[start:stop]        # (m, H, W), broadcasts over the image axis
+        vy = vy_all[start:stop]
+        vx = cov_norm * (uxx - ux ** 2)
+        vxy = cov_norm * (uxy - ux * uy)
+
+        s_map = (((2 * ux * uy + C1) * (2 * vxy + C2)) /
+                 ((ux ** 2 + uy ** 2 + C1) * (vx + vy + C2)))
+        s_map = s_map * valid_f
+
+        mssim[:, start:stop] = s_map.sum(dim=(-2, -1)) / n_valid
+        if sim_maps is not None:
+            sim_maps[:, start:stop] = s_map
+
+    best_idx = mssim.argmax(dim=1)
+
+    if return_shifts_and_local_maps:
+        shifts = torch.stack([_gather_best(best_dy, best_idx),
+                               _gather_best(best_dx, best_idx)], dim=1)
+        return mssim, sim_maps, best_idx, shifts
+    return mssim

@@ -123,7 +123,7 @@ def radial_average(
     counts = counts.clamp(min=1)
 
     image_flat = image.reshape(n, -1)
-    profile = torch.zeros((n, n_bins), device=device)
+    profile = torch.zeros((n, n_bins), device=device, dtype=image.dtype)
     idx_expanded = r_bin_idx.unsqueeze(0).expand(n, -1)
     profile.scatter_add_(1, idx_expanded, image_flat)
     profile = profile / counts.unsqueeze(0)
@@ -140,10 +140,19 @@ def verify_mask_exceeds_search(mask:torch.Tensor, max_width:int, mask_zero_tol: 
     """
     Confirm that the outer region of the mask (zero-valued pixels)
     is large enough to accommodate the translational search range.
+
+    The margin is measured along y/x -- from the outermost non-zero radius
+    of the mask out to the edge of the *inscribed* circle, min(H, W) // 2 --
+    because that is the direction in which a shifted mask first runs out of
+    box. Measuring instead to the corner (the largest radius the radial
+    profile reaches, ~0.707 * box) would overstate the available margin by
+    ~40% and green-light searches that clip.
     """
-    x, y = class2d_helpers.radial_average(mask)
-    outer_radius = (y < mask_zero_tol).sum().item()
-    return outer_radius > max_width
+    radii, profile = radial_average(mask)
+    nonzero = profile.abs() >= mask_zero_tol
+    mask_edge = radii[nonzero].max() if nonzero.any() else radii.new_zeros(())
+    margin = min(mask.shape[-2:]) // 2 - mask_edge
+    return bool(margin > max_width)
 
 
 def estimate_density_threshold(
@@ -538,11 +547,13 @@ def prepare_data(
             max_offset_fraction=max_offset_fraction, vol_label=label, device=device,
         )
         
-        sym_file = files("sifter.particle.data") / f"expand_{sym}.star"
-        sym_ops = symmetry.generate_sym_ops(sym_file)
-        eulers = symmetry.random_orientations_asymmetric_unit(
-            max(20, int(n_orient / len(sym_ops))), sym, sym_ops=sym_ops, as_matrix=False)
-        
+#        sym_file = files("sifter.particle.data") / f"expand_{sym}.star"
+#        sym_ops = symmetry.generate_sym_ops(sym_file)
+#        eulers = symmetry.random_orientations_asymmetric_unit(
+#            max(20, int(n_orient / len(sym_ops))), sym, sym_ops=sym_ops, as_matrix=False)
+        rng = np.random.default_rng()
+        eulers = symmetry._sample_random_eulers(n_orient, rng)
+
         R_xyz = Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix()
         R_xyz = torch.from_numpy(R_xyz).to(device=device, dtype=volume.dtype)
         R_zyx = xyz_matrices_to_zyx(R_xyz)
