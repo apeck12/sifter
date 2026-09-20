@@ -3,7 +3,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
-def generate_sym_ops(sym_file: str) -> list:
+def generate_sym_ops(sym_file: str) -> np.ndarray:
     """
     Generate a list of rotational symmetry operations.
 
