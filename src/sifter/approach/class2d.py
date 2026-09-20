@@ -455,6 +455,20 @@ def crop_or_pad_to_shape(tensor: torch.Tensor, target_shape: tuple[int, ...]) ->
     return tensor[tuple(slices)]
 
 
+def flag_bad_classes(class_averages_t: torch.Tensor, mask: torch.Tensor, threshold: float=0.75):
+    """
+    Flag bad classes, in particular:
+    1) empty classes, based on zero-values at all pixels
+    2) classes from edge regions, based on significantly negative skew
+    A mask is returned with 0 values indicating bad classes.
+    """
+    flat = class_averages_t.reshape(class_averages_t.shape[0], -1)
+    nonzero_mask = ~(flat == 0).all(dim=1)
+    medians = class_averages_t[:, mask.bool()].median(dim=1).values
+    class_mask = (medians < threshold) * nonzero_mask
+    return class_mask
+
+
 def preprocess_volume(
     vol_path: str, angpix: float, target_shape_3d: tuple, 
     mask: torch.Tensor, max_offset_fraction: float = 0.05, 
