@@ -83,7 +83,7 @@ def euler_to_matrix_batch(eulers: np.ndarray) -> np.ndarray:
     return Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix()
 
 
-def geodesic_distance_SO3_matrix_batch(R1, R2, eps=1e-7, in_degrees: bool=True):
+def geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees: bool=True):
     """
     Parallel geodesic distance between rotation matrices on SO(3).
 
@@ -91,36 +91,56 @@ def geodesic_distance_SO3_matrix_batch(R1, R2, eps=1e-7, in_degrees: bool=True):
     ----------
     R1: (..., 3, 3) array of rotation matrices
     R2: (..., 3, 3) array of rotation matrices (broadcastable to R1)
-    eps: numerical safety margin for arccos domain
     in_degrees: if True, return theta in degrees
 
     Returns
     -------
     d: (...) array of geodesic distances (radians)
     """
-    # Relative rotation: R = R1^T R2
-    R0 = np.einsum("...ji,...jk->...ik", R1, R2)
-
-    # trace of relative rotation
-    tr = np.einsum("...ii->...", R0)
-
-    # cos(theta) = (tr - 1) / 2
-    cos_theta = (tr - 1.0) * 0.5
-
-    # clip for numerical stability (slightly inside [-1, 1])
-    #cos_theta = np.clip(cos_theta, -1.0 + eps, 1.0 - eps)
-    cos_theta = np.clip(cos_theta, -1.0, 1.0)
-    theta = np.arccos(cos_theta)
-    
+    R_rel = np.einsum('nji,njk->nik', R1, R2)
+    traces = np.trace(R_rel, axis1=1, axis2=2)
+    angles = np.arccos(np.clip((traces - 1.0) / 2.0, -1.0, 1.0))
     if in_degrees:
-        return np.rad2deg(theta)
-    return theta
+        return np.degrees(angles) 
+    return angles
 
 
-def geodesic_distance_SO3_euler_batch(e1: np.ndarray, e2: np.ndarray, in_degrees: bool=True):
+def geodesic_distance_symSO3_matrix_batch(
+    R1: np.ndarray, R2: np.ndarray, sym_ops: np.ndarray, in_degrees: bool=True,
+):
+    """
+    Symmetry-aware geodesic distance between corresponding Euler angles
+    from two refinements, minimized over all symmetry equivalents.
+
+    Parameters
+    ----------
+    R1: (..., 3, 3) array of rotation matrices
+    R2: (..., 3, 3) array of rotation matrices (broadcastable to R1)
+    sym_ops : array (n_sym, 3, 3) rotation matrices
+    in_degrees: if True, return theta in degrees
+
+    Returns
+    -------
+    d: (...) array of geodesic distances 
+    """
+    N = R1.shape[0]
+    best = np.full(N, np.inf)
+
+    for op in sym_ops:                                 
+        R2_alt = R2 @ op # (N,3,3): R2[n] @ op
+        angles = geodesic_distance_SO3_matrix_batch(R1, R2_alt, in_degrees=False)
+        best = np.minimum(best, angles)
+
+    return np.degrees(best) if in_degrees else best
+
+
+def geodesic_distance_SO3_euler_batch(
+    e1: np.ndarray, e2: np.ndarray, in_degrees: bool=True, sym_ops: np.ndarray=None,
+):
     """
     Geodesic distance on SO(3) between two Euler angles provided
-    in intrinsic ZYZ convention and degrees. 
+    in intrinsic ZYZ convention and degrees. If symmetry ops are
+    provided, compute the symmetry-aware geodesic distance.
     
     Parameters
     ----------
@@ -134,7 +154,10 @@ def geodesic_distance_SO3_euler_batch(e1: np.ndarray, e2: np.ndarray, in_degrees
     """
     R1 = euler_to_matrix_batch(e1)
     R2 = euler_to_matrix_batch(e2)
-    return geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees=in_degrees)
+    if sym_ops is None:
+        return geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees=in_degrees)
+    else:
+        return geodesic_distance_symSO3_matrix_batch(R1, R2, in_degrees=in_degrees)
 
 
 def geodesic_midpoint_pairs(R1, R2):
