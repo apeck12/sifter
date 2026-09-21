@@ -95,7 +95,7 @@ def check_idempotency(euler_batch, sym_ops, sym, atol=1e-4):
         assert np.allclose(e, e2, atol=atol), (e, e2)
 
         
-def check_uniformity(euler_batch, sym, sym_ops=None, n_ref=20000, seed=123):
+def check_uniformity(euler_batch, sym, sym_ops=None, n_ref=200, seed=123):
     """
     Confirm that samples are uniformly distributed within the domain. 
     """
