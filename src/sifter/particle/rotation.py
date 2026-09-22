@@ -83,15 +83,19 @@ def euler_to_matrix_batch(eulers: np.ndarray) -> np.ndarray:
     return Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix()
 
 
-def geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees: bool=True):
+def geodesic_distance_SO3_matrix_batch(
+    R1, R2, in_degrees: bool=True, return_average: bool = False,
+):
     """
-    Parallel geodesic distance between rotation matrices on SO(3).
+    Parallel geodesic distance between rotation matrices on SO(3),
+    optionally returning the geodesic average rotation as well.
 
     Parameters
     ----------
     R1: (..., 3, 3) array of rotation matrices
     R2: (..., 3, 3) array of rotation matrices (broadcastable to R1)
     in_degrees: if True, return theta in degrees
+    return_average: if True, return the average Euler angle
 
     Returns
     -------
@@ -100,17 +104,23 @@ def geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees: bool=True):
     R_rel = np.einsum('nji,njk->nik', R1, R2)
     traces = np.trace(R_rel, axis1=1, axis2=2)
     angles = np.arccos(np.clip((traces - 1.0) / 2.0, -1.0, 1.0))
-    if in_degrees:
-        return np.degrees(angles) 
-    return angles
+    d = np.degrees(angles) if in_degrees else angles
+
+    if return_average:
+        avg = geodesic_midpoint_pairs(R1, R2)
+        return d, avg
+    return d
 
 
 def geodesic_distance_symSO3_matrix_batch(
-    R1: np.ndarray, R2: np.ndarray, sym_ops: np.ndarray, in_degrees: bool=True,
+    R1: np.ndarray, R2: np.ndarray, sym_ops: np.ndarray,
+    in_degrees: bool=True, return_average: bool=False,
 ):
     """
     Symmetry-aware geodesic distance between corresponding Euler angles
-    from two refinements, minimized over all symmetry equivalents.
+    from two refinements, minimized over all symmetry equivalents. Optionally
+    returns the geodesic average rotation, computed using the symmetry-equivalent 
+    of R2 that minimized the distance for each sample.
 
     Parameters
     ----------
@@ -125,17 +135,27 @@ def geodesic_distance_symSO3_matrix_batch(
     """
     N = R1.shape[0]
     best = np.full(N, np.inf)
+    best_R2_alt = np.empty_like(R2) if return_average else None
 
-    for op in sym_ops:                                 
+    for op in sym_ops:            
         R2_alt = R2 @ op # (N,3,3): R2[n] @ op
         angles = geodesic_distance_SO3_matrix_batch(R1, R2_alt, in_degrees=False)
-        best = np.minimum(best, angles)
+        mask = angles < best
+        best = np.where(mask, angles, best)
+        if return_average:
+            best_R2_alt[mask] = R2_alt[mask]
 
-    return np.degrees(best) if in_degrees else best
+    d = np.degrees(best) if in_degrees else best
+
+    if return_average:
+        avg = geodesic_midpoint_pairs(R1, best_R2_alt)
+        return d, avg
+    return d
 
 
 def geodesic_distance_SO3_euler_batch(
     e1: np.ndarray, e2: np.ndarray, in_degrees: bool=True, sym_ops: np.ndarray=None,
+    return_average: bool = False, average_as_euler: bool = True,
 ):
     """
     Geodesic distance on SO(3) between two Euler angles provided
@@ -147,17 +167,37 @@ def geodesic_distance_SO3_euler_batch(
     e1: (N, 3) array of Euler angles
     e2: (N, 3) array of Euler angles
     in_degrees: if True, return theta in degrees
+    sym_ops : optional (n_sym, 3, 3) array of symmetry rotation matrices
+    return_average : if True, also return the average rotation
+        (geodesic midpoint), using the symmetry-equivalent of e2 that
+        minimizes distance to e1 when sym_ops is provided
+    average_as_euler : if True (and return_average), return the average
+        rotation as ZYZ Euler angles (degrees) instead of a matrix
     
     Returns
     -------
-    geodesic distance between two Euler angles
+    d: geodesic distances
+    avg : (only if return_average) average rotation, as matrix (N,3,3)
+        or Euler angles (N,3) if average_as_euler
     """
     R1 = euler_to_matrix_batch(e1)
     R2 = euler_to_matrix_batch(e2)
+
     if sym_ops is None:
-        return geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees=in_degrees)
+        result = geodesic_distance_SO3_matrix_batch(
+            R1, R2, in_degrees=in_degrees, return_average=return_average
+        )
     else:
-        return geodesic_distance_symSO3_matrix_batch(R1, R2, sym_ops, in_degrees=in_degrees)
+        result = geodesic_distance_symSO3_matrix_batch(
+            R1, R2, sym_ops, in_degrees=in_degrees, return_average=return_average
+        )
+
+    if return_average and average_as_euler:
+        d, avg_R = result
+        avg_euler = Rotation.from_matrix(avg_R).inv().as_euler('ZYZ', degrees=True)
+        return d, avg_euler
+
+    return result
 
 
 def geodesic_midpoint_pairs(R1, R2):
