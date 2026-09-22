@@ -157,7 +157,7 @@ def geodesic_distance_SO3_euler_batch(
     if sym_ops is None:
         return geodesic_distance_SO3_matrix_batch(R1, R2, in_degrees=in_degrees)
     else:
-        return geodesic_distance_symSO3_matrix_batch(R1, R2, in_degrees=in_degrees)
+        return geodesic_distance_symSO3_matrix_batch(R1, R2, sym_ops, in_degrees=in_degrees)
 
 
 def geodesic_midpoint_pairs(R1, R2):
