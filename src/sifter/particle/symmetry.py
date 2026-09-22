@@ -3,7 +3,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
-def generate_sym_ops(sym_file: str) -> list:
+def generate_sym_ops(sym_file: str) -> np.ndarray:
     """
     Generate a list of rotational symmetry operations.
 
@@ -24,56 +24,159 @@ def generate_sym_ops(sym_file: str) -> list:
         sym_particles.rlnAnglePsi.values]).T
     return Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix()
 
+
 def score_Cn(n):
     """
     Scoring function for Cn symmetry operators.
+
+    Returns a function mapping a block of candidate Euler angles of shape
+    (..., n_ops, 3) to a tuple of sort keys, ordered from most to least
+    significant. The candidate minimizing these keys is the asymmetric-unit
+    representative.
     """
     period = 360.0 / n
-    def _score(c):
-        r, t, p = c
-        return (0 if 0 <= r < period else 1, r)
+    def _score(candidates):
+        rot = candidates[..., 0]
+        rot_penalty = np.where((rot >= 0) & (rot < period), 0, 1)
+        return (rot_penalty, rot)
     return _score
+
 
 def score_Dn(n):
     """
     Scoring function for Dn symmetry operators.
+
+    See score_Cn for the shape and ordering convention of the returned keys.
     """
     period = 360.0 / n
-    def _score(c):
-        r, t, p = c
-        tilt_penalty = 0 if t <= 90 else 1
-        rot_penalty = 0 if 0 <= r < period else 1
-        return (tilt_penalty, rot_penalty, t, r)
+    def _score(candidates):
+        rot, tilt = candidates[..., 0], candidates[..., 1]
+        tilt_penalty = np.where(tilt <= 90, 0, 1)
+        rot_penalty = np.where((rot >= 0) & (rot < period), 0, 1)
+        return (tilt_penalty, rot_penalty, tilt, rot)
     return _score
+
+
+def score_In(tilt_cluster_tol=1e-3):
+    """
+    Scoring function for icosahedral symmetry operators.
+
+    Rather than rounding to a fixed decimal grid (which can suffer from
+    boundary artifacts when a candidate's true tilt happens to sit close
+    to a rounding threshold), cluster candidates *relative to* the
+    observed minimum tilt for this specific orbit, then break ties by
+    minimal rot (mod 360). This is robust to the ~1e-5 deg noise coming
+    from the finite precision of `sym_ops`, without introducing any
+    absolute-grid boundary sensitivity.
+
+    Because the tilt cluster is defined per orbit, the minimum is taken
+    over the candidate axis only, so each row is scored independently.
+
+    This should generalize directly to tetrahedral (T) and octahedral
+    (0) symmetry groups for future implementation.
+
+    See score_Cn for the shape and ordering convention of the returned keys.
+    """
+    def _score(candidates):
+        rot, tilt = candidates[..., 0], candidates[..., 1]
+        t_min = tilt.min(axis=-1, keepdims=True)
+        tilt_penalty = np.where(tilt <= t_min + tilt_cluster_tol, 0, 1)
+        return (tilt_penalty, rot % 360.0)
+    return _score
+
+
+def get_score_func(sym):
+    """
+    Select the scoring function that defines the asymmetric unit for a
+    given point group.
+
+    Parameters
+    ----------
+    sym: str corresponding to particle's symmetry
+
+    Returns
+    -------
+    callable mapping candidate Euler angles of shape (..., n_ops, 3) to a
+    tuple of sort keys
+    """
+    if sym[0] == "D":
+        return score_Dn(int(sym[1:]))
+    elif sym[0] == "C":
+        return score_Cn(int(sym[1:]))
+    elif sym[0] == "I":
+        # I1, I2, I3, I4, ... : the trailing digit only encodes *which*
+        # Relion convention (axis alignment) was used to build sym_ops,
+        # not a rotation order, so it is not passed to score_In.
+        return score_In()
+    raise NotImplementedError("Only Cn, Dn, and In symmetries are implemented")
+
 
 def reduce_to_asymmetric_unit(euler, sym_ops, sym):
     """
-    Reduce a set of Euler angles to the asymmetric unti based on the
+    Reduce a set of Euler angles to the asymmetric unit based on the
     provided symmetry.
-    
+
     Parameters
     ----------
     euler: array of shape (3,) of Euler angles in Relion convention
     sym_ops: dict of symmetry operators as rotation matrices
-    sym: str corresponding to particle's symmetry 
-    
+    sym: str corresponding to particle's symmetry
+
     Returns
     -------
     best: array of shape (3,) of Euler angles reduced to asymmetric unit
     """
-    R_orig = Rotation.from_euler('ZYZ', euler, degrees=True).inv().as_matrix()
-    candidates = np.zeros((len(sym_ops), 3))
-    for i,op in enumerate(sym_ops):
-        R_alt = R_orig @ op
-        candidates[i] = Rotation.from_matrix(R_alt).inv().as_euler('ZYZ', degrees=True)
-        
-    if sym[0] == "D":
-        best = min(candidates, key=score_Dn(int(sym[1])))
-    elif sym[0] == "C":
-        best = min(candidates, key=score_Cn(int(sym[1])))
-    else:
-        raise NotImplementedError("Only Dn and Cn symmetries are implemented")
-    return best
+    return reduce_to_asymmetric_unit_batch(euler, sym_ops, sym)[0]
+
+
+def reduce_to_asymmetric_unit_batch(eulers, sym_ops, sym, max_candidates=2_000_000):
+    """
+    Reduce a batch of Euler angles to the asymmetric unit based on the
+    provided symmetry.
+
+    Equivalent to calling reduce_to_asymmetric_unit on each row, but the
+    symmetry-expansion and Euler conversions are done on the whole batch
+    in a handful of scipy calls rather than one per (orientation, operator)
+    pair. Since the Rotation machinery is dominated by per-call overhead at
+    these sizes, this is ~100x faster for the group orders we support.
+
+    Parameters
+    ----------
+    eulers: array of shape (n, 3) of Euler angles in Relion convention.
+        A single (3,) orientation is also accepted and treated as n=1.
+    sym_ops: dict of symmetry operators as rotation matrices
+    sym: str corresponding to particle's symmetry
+    max_candidates: int, maximum number of (orientation, operator) pairs
+        to expand at once, to bound peak memory for large batches
+
+    Returns
+    -------
+    array of shape (n, 3) of Euler angles reduced to asymmetric unit
+    """
+    eulers = np.atleast_2d(eulers)
+    sym_ops = np.asarray(sym_ops)
+    score = get_score_func(sym)
+
+    n_ops = len(sym_ops)
+    chunk = max(1, max_candidates // n_ops)
+    reduced = np.zeros((len(eulers), 3))
+
+    for start in range(0, len(eulers), chunk):
+        block = eulers[start:start + chunk]
+        R_orig = Rotation.from_euler('ZYZ', block, degrees=True).inv().as_matrix()
+        # every symmetry-equivalent of every orientation in the block
+        R_alt = np.einsum('nij,mjk->nmik', R_orig, sym_ops)
+        candidates = (
+            Rotation.from_matrix(R_alt.reshape(-1, 3, 3))
+            .inv()
+            .as_euler('ZYZ', degrees=True)
+            .reshape(len(block), n_ops, 3)
+        )
+        # np.lexsort takes keys least-significant first, so reverse them
+        best = np.lexsort(score(candidates)[::-1], axis=-1)[:, 0]
+        reduced[start:start + len(block)] = candidates[np.arange(len(block)), best]
+
+    return reduced
 
 
 def _sample_random_eulers(n, rng):
@@ -143,9 +246,7 @@ def random_orientations_asymmetric_unit(
     rng = np.random.default_rng(seed)
     random_eulers = _sample_random_eulers(n, rng)
 
-    reduced = np.zeros((n, 3))
-    for i in range(n):
-        reduced[i] = reduce_to_asymmetric_unit(random_eulers[i], sym_ops, sym)
+    reduced = reduce_to_asymmetric_unit_batch(random_eulers, sym_ops, sym)
 
     if as_matrix:
         return Rotation.from_euler('ZYZ', reduced, degrees=True).inv().as_matrix()

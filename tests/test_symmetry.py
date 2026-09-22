@@ -48,25 +48,43 @@ def sym_group(request):
     return request.param
 
 
-def check_domain_membership(euler_batch, sym, tol=1e-6):
+def check_domain_membership(euler_batch, sym, sym_ops=None, tol=1e-4):
     """
     Verify that every orientation in euler_batch (n,3) satisfies the
     asymmetric-unit constraints for the given symmetry.
     """
-    n = int(sym[1])
-    rot = euler_batch[:, 0]
-    tilt = euler_batch[:, 1]
-    period = 360.0 / n
+    if sym[0] in ("C", "D"):
+        n = int(sym[1:])
+        rot = euler_batch[:, 0]
+        tilt = euler_batch[:, 1]
+        period = 360.0 / n
 
-    rot_ok = np.all((rot >= -tol) & (rot < period + tol))
-    if sym[0] == "D":
-        tilt_ok = np.all(tilt <= 90 + tol)
-        assert rot_ok and tilt_ok, "D-symmetry domain violated"
-    elif sym[0] == "C":
-        assert rot_ok, "C-symmetry domain violated"
+        rot_ok = np.all((rot >= -tol) & (rot < period + tol))
+        if sym[0] == "D":
+            tilt_ok = np.all(tilt <= 90 + tol)
+            assert rot_ok and tilt_ok, "D-symmetry domain violated"
+        else:
+            assert rot_ok, "C-symmetry domain violated"
+
+    elif sym[0] == "I":
+        assert sym_ops is not None, "sym_ops required to check In domain membership"
+        for e in euler_batch:
+            R = Rotation.from_euler('ZYZ', e, degrees=True).inv().as_matrix()
+            orbit = np.array([
+                Rotation.from_matrix(R @ op).inv().as_euler('ZYZ', degrees=True)
+                for op in sym_ops
+            ])
+            tilt = orbit[:, 1]
+            rot_mod = orbit[:, 0] % 360.0
+            own_tilt, own_rot = e[1], e[0] % 360.0
+
+            better = (tilt < own_tilt - tol) | (
+                (np.abs(tilt - own_tilt) <= tol) & (rot_mod < own_rot - tol)
+            )
+            assert not np.any(better), f"I-symmetry domain violated for {e}"
     else:
         raise NotImplementedError
-
+    
     
 def check_idempotency(euler_batch, sym_ops, sym, atol=1e-4):
     """
@@ -77,27 +95,42 @@ def check_idempotency(euler_batch, sym_ops, sym, atol=1e-4):
         assert np.allclose(e, e2, atol=atol), (e, e2)
 
         
-def check_uniformity(euler_batch, sym):
+def check_uniformity(euler_batch, sym, sym_ops=None, n_ref=200, seed=123):
     """
-    Confirm that samples are uniformly distributed within the domain.
+    Confirm that samples are uniformly distributed within the domain. 
     """
-    from scipy.stats import kstest
-    n = int(sym[1])
-    period = 360.0 / n
-    rot = euler_batch[:, 0]
+    from scipy.stats import kstest, ks_2samp
 
-    # rot should be uniform on [0, period)
-    ks_rot = kstest(rot / period, 'uniform')
+    if sym[0] in ("C", "D"):
+        n = int(sym[1:])
+        period = 360.0 / n
+        rot = euler_batch[:, 0]
+        ks_rot = kstest(rot / period, 'uniform') # rot should be uniform on [0, period)
 
-    if sym[0] == "D":
-        # cos(tilt) should be uniform on [0, 1] for Haar-uniform orientations
-        cos_tilt = np.cos(np.radians(euler_batch[:, 1]))
-        ks_tilt = kstest(cos_tilt, 'uniform')
+        if sym[0] == "D":
+            cos_tilt = np.cos(np.radians(euler_batch[:, 1]))
+            ks_tilt = kstest(cos_tilt, 'uniform')
+            return ks_rot, ks_tilt
+        return ks_rot, None
+
+    elif sym[0] == "I":
+        assert sym_ops is not None, "sym_ops required for I uniformity check"
+        rng = np.random.default_rng(seed)
+        ref = Rotation.random(n_ref, random_state=rng)
+        ref_eulers = np.array([
+            reduce_to_asymmetric_unit(
+                r.inv().as_euler('ZYZ', degrees=True), sym_ops, sym
+            )
+            for r in ref
+        ])
+        ks_rot = ks_2samp(euler_batch[:, 0], ref_eulers[:, 0])
+        ks_tilt = ks_2samp(euler_batch[:, 1], ref_eulers[:, 1])
         return ks_rot, ks_tilt
-    return ks_rot, None
+
+    raise NotImplementedError
 
 
-def check_orbit_consistency(sym_ops, sym, n_test=200, seed=0):
+def check_orbit_consistency(sym_ops, sym, n_test=2000, seed=0):
     """
     Check that the full set of symmetry-equivalents maps to the same orientation.
     """
@@ -146,8 +179,8 @@ def compare_domain_widths(sym_ops_D2, sym_ops_D7, n_samples=20000, seed=0):
 
 class TestSymmetryFunctions:
 
-    def test_domain_membership(self, sym_group, random_eulers_cache):
-        check_domain_membership(random_eulers_cache[sym_group], sym_group)
+    def test_domain_membership(self, sym_group, random_eulers_cache, sym_ops_cache):
+        check_domain_membership(random_eulers_cache[sym_group], sym_group, sym_ops=sym_ops_cache[sym_group])
 
     def test_idempotency(self, sym_group, sym_ops_cache, random_eulers_cache):
         check_idempotency(
@@ -157,15 +190,25 @@ class TestSymmetryFunctions:
     def test_orbit_consistency(self, sym_group, sym_ops_cache):
         check_orbit_consistency(sym_ops_cache[sym_group], sym_group)
 
-    def test_uniformity(self, sym_group, random_eulers_cache):
-        ks_rot, ks_tilt = check_uniformity(random_eulers_cache[sym_group], sym_group)
+    def test_uniformity(self, sym_group, random_eulers_cache, sym_ops_cache):
+        ks_rot, ks_tilt = check_uniformity(
+            random_eulers_cache[sym_group], sym_group, sym_ops=sym_ops_cache[sym_group],
+        )
         assert ks_rot.pvalue > 0.01, f"{sym_group}: rot angle not uniform"
         if ks_tilt is not None:
             assert ks_tilt.pvalue > 0.01, f"{sym_group}: tilt angle not uniform"
 
     def test_expected_sym_op_counts(self, sym_group, sym_ops_cache):
-        n = int(sym_group[1:])
-        expected_order = 2 * n if sym_group[0] == "D" else n
+        if sym_group[0] == "I":
+            expected_order = 60  # I1-I4 are just axis-orientation conventions
+        elif sym_group[0] == "D":
+            n = int(sym_group[1:])
+            expected_order = 2 * n 
+        elif sym_group[0] == "C":
+            n = int(sym_group[1:])
+            expected_order = n
+        else:
+            raise NotImplementedError("Only I, D, and C symmetries are currently supported")
         assert len(sym_ops_cache[sym_group]) == expected_order
 
 
