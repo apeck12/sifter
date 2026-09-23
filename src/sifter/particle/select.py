@@ -7,38 +7,35 @@ from scipy.sparse.csgraph import connected_components
 
 def select_reliable_particles(
     df: pd.DataFrame, 
-    ctol: float, 
-    rtol: float, 
+    ctol: float | tuple | list, 
+    rtol: float | tuple | list, 
     below: bool=True,
-    symmetry: float=-1,
+    eps = 1e-3,
 ) -> pd.DataFrame:
     """
     Select particles that meet the coordinate and orientation reliability criteria.
+    If ctol or rtol is float and below is True, the lower bound is set to zero.
+    If ctol or rtol is float and below is False, the lower bound is the maximum.
     
     Parameters
     ----------
     df: average particle coordinates, with coordinate and orientation discrepancies
     ctol: threshold for inter-run coordinate error
     rtol: threshold for inter-run orientation error
-    max_distance: maximum distance to map refined to original coordinates
     below: if True, select coordinates below this threshold
-    symmetry: multiples of this value are considered rotationally equivalent
+        ignored for whichever of ctol/rtol is provided as a list/tuple
+    eps: tolerance value so that particles near threshold aren't clipped
     
     Returns
     -------
     df_select: selected particles' original and refined coordinates and discrepancies
     """
-    if symmetry == -1:
-        wrap_rerror = np.min(np.vstack((df.rerror.values, 180 - df.rerror.values)).T, axis=1)
-    else:
-        wrap_rerror = np.min(np.vstack((df.rerror.values % symmetry, (180 - df.rerror.values) % symmetry)).T, axis=1)
+    if not isinstance(ctol, (tuple, list)):
+        ctol = (0, ctol) if below else (ctol, df.cerror.max() + eps)
+    if not isinstance(rtol, (tuple, list)):
+        rtol = (0, rtol) if below else (rtol, df.rerror.max() + eps)    
         
-    if below:
-        df_select = df[(df.cerror < ctol) & (wrap_rerror < rtol)]
-    else:
-        df_select = df[(df.cerror > ctol) & (wrap_rerror > rtol)]
-    
-    return df_select
+    return df[(df.cerror > ctol[0]) & (df.cerror < ctol[1]) & (df.rerror > rtol[0]) & (df.rerror < rtol[1])]
 
 
 def omit_edge_particles(
