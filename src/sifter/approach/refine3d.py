@@ -5,7 +5,7 @@ from scipy.spatial.transform import Rotation
 from typing import Optional, Dict, List, Sequence, Union
 
 
-def reliability_from_pairs(df1: pd.DataFrame, df2: pd.DataFrame) -> pd.DataFrame:
+def reliability_from_pairs(df1: pd.DataFrame, df2: pd.DataFrame, sym_ops: np.ndarray=None) -> pd.DataFrame:
     """
     Compute particles' coordinate and orientation discrepancies between two 
     independent refinement runs and gather average positions and orientations.
@@ -14,6 +14,7 @@ def reliability_from_pairs(df1: pd.DataFrame, df2: pd.DataFrame) -> pd.DataFrame
     ----------
     df1: coordinates and euler angles from first refinement run
     df2: coordinates and euler angles from second refinement run
+    sym_ops: optional (N,3,3) array of symmetry operations
     
     Returns
     -------
@@ -29,11 +30,9 @@ def reliability_from_pairs(df1: pd.DataFrame, df2: pd.DataFrame) -> pd.DataFrame
     cavg = 0.5 * (df1[['x','y','z']].values + df2[['x','y','z']].values)
     
     # difference between euler angles and average
-    edelta = rotation.geodesic_distance_SO3_euler_batch(df1[['rot','tilt','psi']].values, df2[['rot','tilt','psi']].values)
-    R1 = rotation.euler_to_matrix_batch(df1[['rot','tilt','psi']].values)
-    R2 = rotation.euler_to_matrix_batch(df2[['rot','tilt','psi']].values)
-    Ravg = rotation.geodesic_midpoint_pairs(R1, R2)
-    eavg = Rotation.from_matrix(Ravg).inv().as_euler("ZYZ", degrees=True)
+    edelta, eavg = rotation.geodesic_distance_SO3_euler_batch(
+        df1[['rot','tilt','psi']].values, df2[['rot','tilt','psi']].values, sym_ops=sym_ops, return_average=True,
+    )
     
     # compile together into a pandas dataframe
     compiled = np.hstack((cavg, np.expand_dims(cdelta, axis=0).T, eavg, np.expand_dims(edelta, axis=0).T))
