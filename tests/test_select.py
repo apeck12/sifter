@@ -101,8 +101,8 @@ class TestSelectReliableParticles:
         result = select_reliable_particles(synthetic_df, ctol=ctol, rtol=rtol, below=below, eps=eps)
 
         if below:
-            c_lo, c_hi = 0, ctol
-            r_lo, r_hi = 0, rtol
+            c_lo, c_hi = -eps, ctol + eps
+            r_lo, r_hi = -eps, rtol + eps
         else:
             c_lo, c_hi = ctol, synthetic_df.cerror.max() + eps
             r_lo, r_hi = rtol, synthetic_df.rerror.max() + eps
@@ -144,6 +144,31 @@ class TestSelectReliableParticles:
         assert len(result) == 1
         assert result.iloc[0]['cerror'] == 1.0
 
+    def test_zero_error_particles_retained(self):
+        """
+        Particles whose two runs agree exactly (cerror/rerror == 0) are the
+        most reliable ones in the set, so a float threshold with below=True
+        must keep them. A strict `> 0` lower bound silently dropped them.
+        """
+        df = pd.DataFrame({'cerror': [0.0, 0.5, 1.0], 'rerror': [0.0, 0.5, 1.0]})
+        result = select_reliable_particles(df, ctol=2.0, rtol=2.0, below=True)
+        assert result.index.tolist() == [0, 1, 2]
+
+    def test_float_threshold_boundary_retained_when_below(self):
+        """
+        eps exists so particles sitting on the threshold aren't clipped, so a
+        particle at exactly ctol/rtol survives the float+below=True path.
+        """
+        df = pd.DataFrame({'cerror': [1.0, 1.5], 'rerror': [2.0, 2.5]})
+        result = select_reliable_particles(df, ctol=1.0, rtol=2.0, below=True)
+        assert result.index.tolist() == [0]
+
+    def test_eps_padding_scales_with_eps(self):
+        """A particle just past the threshold is kept only if eps covers it."""
+        df = pd.DataFrame({'cerror': [1.05], 'rerror': [1.05]})
+        assert select_reliable_particles(df, ctol=1.0, rtol=1.0, eps=1e-3).empty
+        assert len(select_reliable_particles(df, ctol=1.0, rtol=1.0, eps=0.1)) == 1
+
     def test_no_particles_selected(self, synthetic_df):
         result = select_reliable_particles(synthetic_df, ctol=0.0, rtol=0.0, below=True)
         assert result.empty
@@ -173,9 +198,12 @@ class TestSelectReliableParticles:
             'cerror': rng.uniform(0, 10, size=n),
             'rerror': rng.uniform(0, 10, size=n),
         })
-        ctol, rtol = 3.0, 6.0
-        result = select_reliable_particles(df, ctol=ctol, rtol=rtol, below=True)
-        expected = df[(df.cerror > 0) & (df.cerror < ctol) & (df.rerror > 0) & (df.rerror < rtol)]
+        ctol, rtol, eps = 3.0, 6.0, 1e-3
+        result = select_reliable_particles(df, ctol=ctol, rtol=rtol, below=True, eps=eps)
+        expected = df[
+            (df.cerror > -eps) & (df.cerror < ctol + eps) &
+            (df.rerror > -eps) & (df.rerror < rtol + eps)
+        ]
         pd.testing.assert_frame_equal(result, expected)
         
     def test_masking_logic_with_known_rows(self):

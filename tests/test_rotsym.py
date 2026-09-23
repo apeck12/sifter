@@ -233,3 +233,96 @@ def test_single_particle_input(sym_ops, sym_group):
         d, 0.0, atol=1e-3,
         err_msg=f"[{sym_group}] single-particle batch failed (d = {d})",
     )
+
+
+# ------------------------------------------------- return_average edge cases
+
+def test_average_supports_broadcast_R2(sym_ops, sym_group):
+    """R2 is documented as broadcastable to R1. The distance always honored
+    that; the return_average path used to index a length-1 array with a
+    length-N mask and raise IndexError."""
+    R1 = random_rotations(5, seed=20)
+    R2 = random_rotations(1, seed=21)
+
+    d, avg = geodesic_distance_symSO3_matrix_batch(
+        R1, R2, sym_ops, in_degrees=True, return_average=True
+    )
+    assert d.shape == (5,), f"[{sym_group}] distance shape {d.shape}, expected (5,)"
+    assert avg.shape == (5, 3, 3), f"[{sym_group}] average shape {avg.shape}"
+
+    d_tiled, avg_tiled = geodesic_distance_symSO3_matrix_batch(
+        R1, np.broadcast_to(R2, R1.shape).copy(), sym_ops,
+        in_degrees=True, return_average=True,
+    )
+    np.testing.assert_allclose(d, d_tiled, atol=1e-12)
+    np.testing.assert_allclose(avg, avg_tiled, atol=1e-12)
+
+
+def test_average_matches_explicit_midpoint(sym_ops, sym_group):
+    """The returned average must be the geodesic midpoint of R1 and the
+    winning symmetry mate of R2 -- i.e. equidistant from both."""
+    R1, R2 = random_rotations(20, seed=22), random_rotations(20, seed=23)
+    d, avg = geodesic_distance_symSO3_matrix_batch(
+        R1, R2, sym_ops, in_degrees=True, return_average=True
+    )
+    d1 = geodesic_distance_SO3_matrix_batch(avg, R1, in_degrees=True)
+    d2 = geodesic_distance_symSO3_matrix_batch(avg, R2, sym_ops, in_degrees=True)
+    np.testing.assert_allclose(
+        d1, d / 2.0, atol=1e-6,
+        err_msg=f"[{sym_group}] average is not halfway from R1",
+    )
+    np.testing.assert_allclose(
+        d2, d / 2.0, atol=1e-6,
+        err_msg=f"[{sym_group}] average is not halfway from R2",
+    )
+
+
+def test_average_falls_back_to_R2_when_no_operator_wins():
+    """With an empty sym_ops no operator ever beats the running best, so
+    every row keeps its seed value. That seed used to be uninitialized
+    memory, which could masquerade as a valid rotation; it must now be R2
+    itself, giving the plain (identity-operator) midpoint."""
+    R1 = random_rotations(4, seed=24)
+    R2 = random_rotations(4, seed=25)
+
+    d, avg = geodesic_distance_symSO3_matrix_batch(
+        R1, R2, np.empty((0, 3, 3)), in_degrees=True, return_average=True
+    )
+    assert np.all(np.isinf(d)), "empty sym_ops should leave distances at inf"
+    np.testing.assert_allclose(
+        avg, geodesic_midpoint_pairs(R1, R2), atol=1e-12,
+        err_msg="empty sym_ops did not fall back to the identity-operator midpoint",
+    )
+
+
+def test_nan_input_fails_loudly_rather_than_returning_garbage():
+    """A NaN makes every `angles < best` comparison False, so that row is
+    never assigned a winning mate. It used to keep uninitialized memory and
+    come back as a plausible-looking rotation matrix; now the NaN is carried
+    through and surfaces as an error from the midpoint decomposition."""
+    R1 = random_rotations(4, seed=24)
+    R2 = random_rotations(4, seed=25)
+    R2[1] = np.nan
+    ops = np.eye(3)[None]
+
+    # distance alone is still well-defined and flags the bad row
+    d = geodesic_distance_symSO3_matrix_batch(R1, R2, ops, in_degrees=True)
+    assert np.isinf(d[1]), "a NaN row should report an unresolved (inf) distance"
+    assert np.all(np.isfinite(d[[0, 2, 3]])), "clean rows should be unaffected"
+
+    with pytest.raises(np.linalg.LinAlgError):
+        geodesic_distance_symSO3_matrix_batch(
+            R1, R2, ops, in_degrees=True, return_average=True
+        )
+
+
+def test_input_not_mutated(sym_ops, sym_group):
+    """best_R2_alt is seeded from R2; make sure it is a copy, not a view."""
+    R1, R2 = random_rotations(6, seed=26), random_rotations(6, seed=27)
+    R2_before = R2.copy()
+    geodesic_distance_symSO3_matrix_batch(
+        R1, R2, sym_ops, in_degrees=True, return_average=True
+    )
+    np.testing.assert_array_equal(
+        R2, R2_before, err_msg=f"[{sym_group}] R2 was mutated in place"
+    )

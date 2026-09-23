@@ -76,3 +76,20 @@ def test_geodesic_midpoint_pairs():
     ref = [R.from_matrix(np.array((R1[i], R2[i]))).mean() for i in range(3)]
     test = geodesic_midpoint_pairs(R1, R2)
     assert [np.allclose(ref[i].as_matrix(), test[i]) for i in range(3)]
+
+def test_geodesic_distance_SO3_euler_batch_single_orientation():
+    """A single (3,) Euler angle is accepted and treated as a batch of one,
+    rather than raising an opaque einsum error from the (3,3) matrix."""
+    e1 = R.random(random_state=30).inv().as_euler("ZYZ", degrees=True)
+    e2 = R.random(random_state=31).inv().as_euler("ZYZ", degrees=True)
+
+    d = geodesic_distance_SO3_euler_batch(e1, e2)
+    assert d.shape == (1,)
+    np.testing.assert_allclose(d, geodesic_distance_SO3_euler_batch(e1[None], e2[None]))
+    np.testing.assert_allclose(d[0], geodesic_distance_SO3_euler(e1, e2), atol=1e-8)
+
+    d, avg = geodesic_distance_SO3_euler_batch(e1, e2, return_average=True)
+    assert avg.shape == (1, 3)
+    np.testing.assert_allclose(
+        geodesic_distance_SO3_euler_batch(avg, e1), d / 2.0, atol=1e-6
+    )
