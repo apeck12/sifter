@@ -14,8 +14,12 @@ def select_reliable_particles(
 ) -> pd.DataFrame:
     """
     Select particles that meet the coordinate and orientation reliability criteria.
-    If ctol or rtol is float and below is True, the lower bound is set to zero.
-    If ctol or rtol is float and below is False, the lower bound is the maximum.
+    If ctol or rtol is float and below is True, the lower bound is zero.
+    If ctol or rtol is float and below is False, the upper bound is the maximum.
+    Bounds derived from a float are padded by eps on the selected side, so
+    that particles sitting exactly on a threshold -- including the zero-error
+    particles that are the most reliable of all -- are retained rather than
+    clipped. Bounds supplied directly as a list/tuple are used as given.
     
     Parameters
     ----------
@@ -31,9 +35,9 @@ def select_reliable_particles(
     df_select: selected particles' original and refined coordinates and discrepancies
     """
     if not isinstance(ctol, (tuple, list)):
-        ctol = (0, ctol) if below else (ctol, df.cerror.max() + eps)
+        ctol = (-eps, ctol + eps) if below else (ctol, df.cerror.max() + eps)
     if not isinstance(rtol, (tuple, list)):
-        rtol = (0, rtol) if below else (rtol, df.rerror.max() + eps)    
+        rtol = (-eps, rtol + eps) if below else (rtol, df.rerror.max() + eps)
         
     return df[(df.cerror > ctol[0]) & (df.cerror < ctol[1]) & (df.rerror > rtol[0]) & (df.rerror < rtol[1])]
 
