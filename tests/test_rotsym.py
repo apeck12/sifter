@@ -12,20 +12,27 @@ from sifter.particle.rotation import (
     geodesic_distance_symSO3_matrix_batch,
     geodesic_midpoint_pairs,
 )
-from sifter.particle.symmetry import generate_sym_ops
+from sifter.particle.symmetry import SYM_OP_PRECISION_DEG, generate_sym_ops
 
 
 def _discover_sym_groups():
     sym_files = list(files("sifter.particle.data").glob("expand_*.star"))
     groups = {}
     for f in sym_files:
-        match = re.search(r"expand_([A-Za-z]+\d+)\.star", f.name)
+        match = re.search(r"expand_([A-Za-z]+\d*)\.star", f.name)
         if match:
             groups[match.group(1)] = f
     return groups
 
 
 SYM_FILES = _discover_sym_groups()
+
+# Tolerance for comparing two rotations that were both derived from sym_ops.
+# 20x the precision floor the Relion starfiles impose (see
+# SYM_OP_PRECISION_DEG): the operators are only closed as a group to ~4.6e-5
+# deg in the worst case (T), so machine-precision tolerances are not available
+# here no matter how exact the code under test is.
+SYM_TOL_DEG = 20 * SYM_OP_PRECISION_DEG
 
 pytestmark = pytest.mark.skipif(
     not SYM_FILES, reason="No symmetry star files found in sifter.particle.data"
@@ -82,9 +89,10 @@ def test_sym_ops_form_closed_group(sym_ops, sym_group):
         d = geodesic_distance_SO3_matrix_batch(
             np.broadcast_to(inv, (n, 3, 3)), sym_ops, in_degrees=True
         )
-        assert d.min() < 1e-2, (
+        assert d.min() < SYM_TOL_DEG, (
             f"[{sym_group}] inverse of op index {idx} was not found in sym_ops "
-            f"(closest match is {d.min():.4f} deg away, group has {n} elements)"
+            f"(closest match is {d.min():.2e} deg away, tolerance {SYM_TOL_DEG:.0e}, "
+            f"group has {n} elements)"
         )
 
 
@@ -99,9 +107,9 @@ def test_zero_distance_for_exact_symmetry_mate(sym_ops, sym_group):
     R2 = R1 @ sym_ops[op_idx]
 
     d = geodesic_distance_symSO3_matrix_batch(R1, R2, sym_ops, in_degrees=True)
-    bad = d > 1e-3
+    bad = d > SYM_TOL_DEG
     np.testing.assert_allclose(
-        d, 0.0, atol=1e-3,
+        d, 0.0, atol=SYM_TOL_DEG,
         err_msg=(
             f"[{sym_group}] exact symmetry mates did not yield zero distance for "
             f"{np.sum(bad)}/{n_particles} particle(s); max = {d.max():.4f} deg"
@@ -171,7 +179,7 @@ def test_invariant_to_choice_of_representative(sym_ops, sym_group):
 
     diff = np.abs(d_ref - d_alt)
     np.testing.assert_allclose(
-        d_ref, d_alt, atol=1e-3,
+        d_ref, d_alt, atol=SYM_TOL_DEG,
         err_msg=(
             f"[{sym_group}] distance changed after replacing R1/R2 with symmetry "
             f"mates; max discrepancy = {diff.max():.4f} deg (check group closure)"
@@ -202,7 +210,7 @@ def test_matches_bruteforce_reference(sym_ops, sym_group):
 
     diff = np.abs(d - expected)
     np.testing.assert_allclose(
-        d, expected, atol=1e-3,
+        d, expected, atol=SYM_TOL_DEG,
         err_msg=(
             f"[{sym_group}] vectorized result disagreed with brute-force reference; "
             f"max discrepancy = {diff.max():.4f} deg"
@@ -230,7 +238,7 @@ def test_single_particle_input(sym_ops, sym_group):
     R2 = R1 @ sym_ops[len(sym_ops) // 2][None]
     d = geodesic_distance_symSO3_matrix_batch(R1, R2, sym_ops, in_degrees=True)
     np.testing.assert_allclose(
-        d, 0.0, atol=1e-3,
+        d, 0.0, atol=SYM_TOL_DEG,
         err_msg=f"[{sym_group}] single-particle batch failed (d = {d})",
     )
 
@@ -267,6 +275,8 @@ def test_average_matches_explicit_midpoint(sym_ops, sym_group):
     )
     d1 = geodesic_distance_SO3_matrix_batch(avg, R1, in_degrees=True)
     d2 = geodesic_distance_symSO3_matrix_batch(avg, R2, sym_ops, in_degrees=True)
+    # not loosened to SYM_TOL_DEG: both legs are computed from the same
+    # sym_ops, so the operator error cancels and this stays at ~1e-13
     np.testing.assert_allclose(
         d1, d / 2.0, atol=1e-6,
         err_msg=f"[{sym_group}] average is not halfway from R1",

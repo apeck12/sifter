@@ -4,10 +4,14 @@ import pytest
 import numpy as np
 from scipy.spatial.transform import Rotation
 from importlib.resources import files
+from sifter.particle.rotation import geodesic_distance_SO3_euler_batch
 from sifter.particle.symmetry import (
+    SYM_OP_PRECISION_DEG,
+    TILT_CLUSTER_TOL,
     generate_sym_ops,
     random_orientations_asymmetric_unit,
     reduce_to_asymmetric_unit,
+    wrap_rot,
 )
 
 
@@ -15,7 +19,7 @@ def _discover_sym_groups():
     sym_files = list(files("sifter.particle.data").glob("expand_*.star"))
     groups = {}
     for f in sym_files:
-        match = re.search(r"expand_([A-Za-z]+\d+)\.star", f.name)
+        match = re.search(r"expand_([A-Za-z]+\d*)\.star", f.name)
         if match:
             groups[match.group(1)] = f
     return groups
@@ -23,6 +27,12 @@ def _discover_sym_groups():
 
 SYM_FILES = _discover_sym_groups()
 N_ORIENT = 500
+
+# Tolerance for comparing two rotations that were both derived from sym_ops.
+# 20x the precision floor the Relion starfiles impose (see
+# SYM_OP_PRECISION_DEG): tight enough to catch a real inconsistency, loose
+# enough that the least precise operator set (T) still clears it ~20x over.
+SYM_TOL_DEG = 20 * SYM_OP_PRECISION_DEG
 
 
 @pytest.fixture(scope="session")
@@ -33,13 +43,21 @@ def sym_ops_cache():
 
 @pytest.fixture(scope="session")
 def random_eulers_cache(sym_ops_cache):
-    """Compute random orientations once per test session, keyed by sym group."""
-    return {
-        sym: random_orientations_asymmetric_unit(
-            N_ORIENT, sym=sym, sym_ops=ops, seed=42
-        )
-        for sym, ops in sym_ops_cache.items()
-    }
+    """Compute random orientations once per test session, keyed by sym group.
+
+    Populated lazily, on first access per group, rather than eagerly for
+    every group up front. A group whose asymmetric unit isn't implemented
+    yet raises NotImplementedError here; building eagerly turned that into
+    a fixture-setup error for *every* group, masking the working ones.
+    """
+    class _LazyCache(dict):
+        def __missing__(self, sym):
+            self[sym] = random_orientations_asymmetric_unit(
+                N_ORIENT, sym=sym, sym_ops=sym_ops_cache[sym], seed=42
+            )
+            return self[sym]
+
+    return _LazyCache()
 
 
 @pytest.fixture(params=sorted(SYM_FILES.keys()))
@@ -66,8 +84,8 @@ def check_domain_membership(euler_batch, sym, sym_ops=None, tol=1e-4):
         else:
             assert rot_ok, "C-symmetry domain violated"
 
-    elif sym[0] == "I":
-        assert sym_ops is not None, "sym_ops required to check In domain membership"
+    elif sym[0] in ("I", "T", "O"):
+        assert sym_ops is not None, "sym_ops required to check I/T/O domain membership"
         for e in euler_batch:
             R = Rotation.from_euler('ZYZ', e, degrees=True).inv().as_matrix()
             orbit = np.array([
@@ -75,24 +93,37 @@ def check_domain_membership(euler_batch, sym, sym_ops=None, tol=1e-4):
                 for op in sym_ops
             ])
             tilt = orbit[:, 1]
-            rot_mod = orbit[:, 0] % 360.0
-            own_tilt, own_rot = e[1], e[0] % 360.0
+            rot_mod = wrap_rot(orbit[:, 0])
+            own_tilt, own_rot = e[1], wrap_rot(e[0])
 
-            better = (tilt < own_tilt - tol) | (
-                (np.abs(tilt - own_tilt) <= tol) & (rot_mod < own_rot - tol)
+            # score_InTO anchors its tilt cluster on the orbit minimum and
+            # then takes the minimal-rot member of that cluster. Re-derive
+            # the cluster the same way, at the scorer's own tolerance:
+            # checking at a tighter tolerance than the scorer clusters at
+            # rejects perfectly good representatives whenever two tilt
+            # levels happen to fall inside the scorer's window.
+            cluster = tilt <= tilt.min() + TILT_CLUSTER_TOL
+            assert own_tilt <= tilt.min() + TILT_CLUSTER_TOL, (
+                f"{sym}-symmetry domain violated: {e} is outside the "
+                f"minimal-tilt cluster"
             )
-            assert not np.any(better), f"I-symmetry domain violated for {e}"
+            better = cluster & (rot_mod < own_rot - tol)
+            assert not np.any(better), f"{sym}-symmetry domain violated for {e}"
     else:
         raise NotImplementedError
     
     
-def check_idempotency(euler_batch, sym_ops, sym, atol=1e-4):
+def check_idempotency(euler_batch, sym_ops, sym, atol=SYM_TOL_DEG):
     """
     Verify that reduced orientations map to themselves.
+
+    Compared as rotations rather than as raw Euler components, for the same
+    reason as check_orbit_consistency below.
     """
     for e in euler_batch:
         e2 = reduce_to_asymmetric_unit(e, sym_ops, sym)
-        assert np.allclose(e, e2, atol=atol), (e, e2)
+        d = geodesic_distance_SO3_euler_batch(e2, e)[0]
+        assert d < atol, f"{sym}: reduction not idempotent ({d:.2e} deg): {e} -> {e2}"
 
         
 def check_uniformity(euler_batch, sym, sym_ops=None, n_ref=200, seed=123):
@@ -113,8 +144,8 @@ def check_uniformity(euler_batch, sym, sym_ops=None, n_ref=200, seed=123):
             return ks_rot, ks_tilt
         return ks_rot, None
 
-    elif sym[0] == "I":
-        assert sym_ops is not None, "sym_ops required for I uniformity check"
+    elif sym[0] in ("I", "T", "O"):
+        assert sym_ops is not None, "sym_ops required for I/T/O uniformity check"
         rng = np.random.default_rng(seed)
         ref = Rotation.random(n_ref, random_state=rng)
         ref_eulers = np.array([
@@ -133,6 +164,14 @@ def check_uniformity(euler_batch, sym, sym_ops=None, n_ref=200, seed=123):
 def check_orbit_consistency(sym_ops, sym, n_test=2000, seed=0):
     """
     Check that the full set of symmetry-equivalents maps to the same orientation.
+
+    The comparison is made between rotations, not between raw Euler components.
+    Near tilt=0 the ZYZ decomposition splits an orientation between rot and psi
+    arbitrarily -- only rot+psi is determined -- so the amplification is ~1/sin
+    (tilt) and two Euler triples differing by ~1e-3 deg componentwise can still
+    describe the same rotation to ~1e-5 deg. Asserting on the components
+    measures the conditioning of the decomposition, not the consistency of the
+    reduction, and trips first on whichever operator set is least precise.
     """
     rng = np.random.default_rng(seed)
     expected_order = len(sym_ops)  # should be 2n for Dn, n for Cn
@@ -148,8 +187,13 @@ def check_orbit_consistency(sym_ops, sym, n_test=2000, seed=0):
             reduce_to_asymmetric_unit(e, sym_ops, sym) for e in orbit_eulers
         ])
         # all members of the orbit must reduce to (numerically) the same answer
-        assert np.allclose(reduced, reduced[0], atol=1e-3), \
-            f"Orbit inconsistency for {sym}"
+        d = geodesic_distance_SO3_euler_batch(
+            reduced, np.broadcast_to(reduced[0], reduced.shape)
+        )
+        assert d.max() < SYM_TOL_DEG, (
+            f"Orbit inconsistency for {sym}: {d.max():.2e} deg "
+            f"(tolerance {SYM_TOL_DEG:.0e})"
+        )
     print(f"{sym}: orbit size={expected_order}, consistency OK")
 
     
@@ -201,6 +245,10 @@ class TestSymmetryFunctions:
     def test_expected_sym_op_counts(self, sym_group, sym_ops_cache):
         if sym_group[0] == "I":
             expected_order = 60  # I1-I4 are just axis-orientation conventions
+        elif sym_group[0] == "T":
+            expected_order = 12
+        elif sym_group[0] == "O":
+            expected_order = 24
         elif sym_group[0] == "D":
             n = int(sym_group[1:])
             expected_order = 2 * n 
