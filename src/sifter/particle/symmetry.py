@@ -25,6 +25,44 @@ def generate_sym_ops(sym_file: str) -> np.ndarray:
     return Rotation.from_euler('ZYZ', eulers, degrees=True).inv().as_matrix()
 
 
+TILT_CLUSTER_TOL = 1e-3
+ROT_WRAP_TOL = 1e-6
+
+# Relion-5 writes starfile angles with about eight significant characters
+# ("109.471207", "-150.00002"), and relion_particle_symmetry_expand exposes no
+# option to widen that. Operators recovered from expand_*.star therefore differ
+# from the exact point group by a small but non-negligible amount. The worst
+# case is T, whose three-fold tilt arccos(-1/3) = 109.471220634 deg is stored
+# as 109.471207, leaving the group closed only to ~4.6e-5 deg (C2/D2 are exact,
+# O is 1.7e-6, D7 9.2e-6, I2 2.5e-5). Any tolerance on a quantity derived from
+# sym_ops has to clear this floor rather than machine precision.
+SYM_OP_PRECISION_DEG = 5e-5
+
+
+def wrap_rot(rot, tol=ROT_WRAP_TOL):
+    """
+    Wrap rot into [0, 360), snapping values within tol of a full turn to 0.
+
+    A plain `rot % 360` is discontinuous at zero: -1e-13 wraps to 360.0 while
+    +1e-13 wraps to 0.0. Candidates are compared after a matrix product and a
+    Euler round-trip, so a candidate whose true rot is 0 lands on either side
+    of that split depending on which orbit member it was derived from, and the
+    minimal-rot tiebreak then returns a different representative for the same
+    orientation. Snapping the near-360 end back to 0 removes the split.
+
+    Parameters
+    ----------
+    rot: array of rot angles in degrees
+    tol: distance from a full turn within which rot is treated as 0
+
+    Returns
+    -------
+    array of rot angles wrapped into [0, 360)
+    """
+    wrapped = np.mod(rot, 360.0)
+    return np.where(wrapped >= 360.0 - tol, 0.0, wrapped)
+
+
 def score_Cn(n):
     """
     Scoring function for Cn symmetry operators.
@@ -57,9 +95,9 @@ def score_Dn(n):
     return _score
 
 
-def score_In(tilt_cluster_tol=1e-3):
+def score_InTO(tilt_cluster_tol=TILT_CLUSTER_TOL):
     """
-    Scoring function for icosahedral symmetry operators.
+    Scoring function for icos/oct/tetr-ahedral symmetry operators.
 
     Rather than rounding to a fixed decimal grid (which can suffer from
     boundary artifacts when a candidate's true tilt happens to sit close
@@ -72,16 +110,13 @@ def score_In(tilt_cluster_tol=1e-3):
     Because the tilt cluster is defined per orbit, the minimum is taken
     over the candidate axis only, so each row is scored independently.
 
-    This should generalize directly to tetrahedral (T) and octahedral
-    (0) symmetry groups for future implementation.
-
     See score_Cn for the shape and ordering convention of the returned keys.
     """
     def _score(candidates):
         rot, tilt = candidates[..., 0], candidates[..., 1]
         t_min = tilt.min(axis=-1, keepdims=True)
         tilt_penalty = np.where(tilt <= t_min + tilt_cluster_tol, 0, 1)
-        return (tilt_penalty, rot % 360.0)
+        return (tilt_penalty, wrap_rot(rot))
     return _score
 
 
@@ -103,12 +138,15 @@ def get_score_func(sym):
         return score_Dn(int(sym[1:]))
     elif sym[0] == "C":
         return score_Cn(int(sym[1:]))
-    elif sym[0] == "I":
+    elif sym[0] in ("I", "T", "O"):
         # I1, I2, I3, I4, ... : the trailing digit only encodes *which*
         # Relion convention (axis alignment) was used to build sym_ops,
-        # not a rotation order, so it is not passed to score_In.
-        return score_In()
-    raise NotImplementedError("Only Cn, Dn, and In symmetries are implemented")
+        # not a rotation order, so it is not passed to score_InTO. T and O
+        # carry no digit at all and share the same scoring function.
+        return score_InTO()
+    raise NotImplementedError(
+        "Only Cn, Dn, T, O, and In symmetries are implemented"
+    )
 
 
 def reduce_to_asymmetric_unit(euler, sym_ops, sym):

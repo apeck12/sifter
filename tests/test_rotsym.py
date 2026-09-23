@@ -12,20 +12,27 @@ from sifter.particle.rotation import (
     geodesic_distance_symSO3_matrix_batch,
     geodesic_midpoint_pairs,
 )
-from sifter.particle.symmetry import generate_sym_ops
+from sifter.particle.symmetry import SYM_OP_PRECISION_DEG, generate_sym_ops
 
 
 def _discover_sym_groups():
     sym_files = list(files("sifter.particle.data").glob("expand_*.star"))
     groups = {}
     for f in sym_files:
-        match = re.search(r"expand_([A-Za-z]+\d+)\.star", f.name)
+        match = re.search(r"expand_([A-Za-z]+\d*)\.star", f.name)
         if match:
             groups[match.group(1)] = f
     return groups
 
 
 SYM_FILES = _discover_sym_groups()
+
+# Tolerance for comparing two rotations that were both derived from sym_ops.
+# 20x the precision floor the Relion starfiles impose (see
+# SYM_OP_PRECISION_DEG): the operators are only closed as a group to ~4.6e-5
+# deg in the worst case (T), so machine-precision tolerances are not available
+# here no matter how exact the code under test is.
+SYM_TOL_DEG = 20 * SYM_OP_PRECISION_DEG
 
 pytestmark = pytest.mark.skipif(
     not SYM_FILES, reason="No symmetry star files found in sifter.particle.data"
@@ -82,9 +89,10 @@ def test_sym_ops_form_closed_group(sym_ops, sym_group):
         d = geodesic_distance_SO3_matrix_batch(
             np.broadcast_to(inv, (n, 3, 3)), sym_ops, in_degrees=True
         )
-        assert d.min() < 1e-2, (
+        assert d.min() < SYM_TOL_DEG, (
             f"[{sym_group}] inverse of op index {idx} was not found in sym_ops "
-            f"(closest match is {d.min():.4f} deg away, group has {n} elements)"
+            f"(closest match is {d.min():.2e} deg away, tolerance {SYM_TOL_DEG:.0e}, "
+            f"group has {n} elements)"
         )
 
 
@@ -99,9 +107,9 @@ def test_zero_distance_for_exact_symmetry_mate(sym_ops, sym_group):
     R2 = R1 @ sym_ops[op_idx]
 
     d = geodesic_distance_symSO3_matrix_batch(R1, R2, sym_ops, in_degrees=True)
-    bad = d > 1e-3
+    bad = d > SYM_TOL_DEG
     np.testing.assert_allclose(
-        d, 0.0, atol=1e-3,
+        d, 0.0, atol=SYM_TOL_DEG,
         err_msg=(
             f"[{sym_group}] exact symmetry mates did not yield zero distance for "
             f"{np.sum(bad)}/{n_particles} particle(s); max = {d.max():.4f} deg"
@@ -171,7 +179,7 @@ def test_invariant_to_choice_of_representative(sym_ops, sym_group):
 
     diff = np.abs(d_ref - d_alt)
     np.testing.assert_allclose(
-        d_ref, d_alt, atol=1e-3,
+        d_ref, d_alt, atol=SYM_TOL_DEG,
         err_msg=(
             f"[{sym_group}] distance changed after replacing R1/R2 with symmetry "
             f"mates; max discrepancy = {diff.max():.4f} deg (check group closure)"
@@ -202,7 +210,7 @@ def test_matches_bruteforce_reference(sym_ops, sym_group):
 
     diff = np.abs(d - expected)
     np.testing.assert_allclose(
-        d, expected, atol=1e-3,
+        d, expected, atol=SYM_TOL_DEG,
         err_msg=(
             f"[{sym_group}] vectorized result disagreed with brute-force reference; "
             f"max discrepancy = {diff.max():.4f} deg"
@@ -230,6 +238,101 @@ def test_single_particle_input(sym_ops, sym_group):
     R2 = R1 @ sym_ops[len(sym_ops) // 2][None]
     d = geodesic_distance_symSO3_matrix_batch(R1, R2, sym_ops, in_degrees=True)
     np.testing.assert_allclose(
-        d, 0.0, atol=1e-3,
+        d, 0.0, atol=SYM_TOL_DEG,
         err_msg=f"[{sym_group}] single-particle batch failed (d = {d})",
+    )
+
+
+# ------------------------------------------------- return_average edge cases
+
+def test_average_supports_broadcast_R2(sym_ops, sym_group):
+    """R2 is documented as broadcastable to R1. The distance always honored
+    that; the return_average path used to index a length-1 array with a
+    length-N mask and raise IndexError."""
+    R1 = random_rotations(5, seed=20)
+    R2 = random_rotations(1, seed=21)
+
+    d, avg = geodesic_distance_symSO3_matrix_batch(
+        R1, R2, sym_ops, in_degrees=True, return_average=True
+    )
+    assert d.shape == (5,), f"[{sym_group}] distance shape {d.shape}, expected (5,)"
+    assert avg.shape == (5, 3, 3), f"[{sym_group}] average shape {avg.shape}"
+
+    d_tiled, avg_tiled = geodesic_distance_symSO3_matrix_batch(
+        R1, np.broadcast_to(R2, R1.shape).copy(), sym_ops,
+        in_degrees=True, return_average=True,
+    )
+    np.testing.assert_allclose(d, d_tiled, atol=1e-12)
+    np.testing.assert_allclose(avg, avg_tiled, atol=1e-12)
+
+
+def test_average_matches_explicit_midpoint(sym_ops, sym_group):
+    """The returned average must be the geodesic midpoint of R1 and the
+    winning symmetry mate of R2 -- i.e. equidistant from both."""
+    R1, R2 = random_rotations(20, seed=22), random_rotations(20, seed=23)
+    d, avg = geodesic_distance_symSO3_matrix_batch(
+        R1, R2, sym_ops, in_degrees=True, return_average=True
+    )
+    d1 = geodesic_distance_SO3_matrix_batch(avg, R1, in_degrees=True)
+    d2 = geodesic_distance_symSO3_matrix_batch(avg, R2, sym_ops, in_degrees=True)
+    # not loosened to SYM_TOL_DEG: both legs are computed from the same
+    # sym_ops, so the operator error cancels and this stays at ~1e-13
+    np.testing.assert_allclose(
+        d1, d / 2.0, atol=1e-6,
+        err_msg=f"[{sym_group}] average is not halfway from R1",
+    )
+    np.testing.assert_allclose(
+        d2, d / 2.0, atol=1e-6,
+        err_msg=f"[{sym_group}] average is not halfway from R2",
+    )
+
+
+def test_average_falls_back_to_R2_when_no_operator_wins():
+    """With an empty sym_ops no operator ever beats the running best, so
+    every row keeps its seed value. That seed used to be uninitialized
+    memory, which could masquerade as a valid rotation; it must now be R2
+    itself, giving the plain (identity-operator) midpoint."""
+    R1 = random_rotations(4, seed=24)
+    R2 = random_rotations(4, seed=25)
+
+    d, avg = geodesic_distance_symSO3_matrix_batch(
+        R1, R2, np.empty((0, 3, 3)), in_degrees=True, return_average=True
+    )
+    assert np.all(np.isinf(d)), "empty sym_ops should leave distances at inf"
+    np.testing.assert_allclose(
+        avg, geodesic_midpoint_pairs(R1, R2), atol=1e-12,
+        err_msg="empty sym_ops did not fall back to the identity-operator midpoint",
+    )
+
+
+def test_nan_input_fails_loudly_rather_than_returning_garbage():
+    """A NaN makes every `angles < best` comparison False, so that row is
+    never assigned a winning mate. It used to keep uninitialized memory and
+    come back as a plausible-looking rotation matrix; now the NaN is carried
+    through and surfaces as an error from the midpoint decomposition."""
+    R1 = random_rotations(4, seed=24)
+    R2 = random_rotations(4, seed=25)
+    R2[1] = np.nan
+    ops = np.eye(3)[None]
+
+    # distance alone is still well-defined and flags the bad row
+    d = geodesic_distance_symSO3_matrix_batch(R1, R2, ops, in_degrees=True)
+    assert np.isinf(d[1]), "a NaN row should report an unresolved (inf) distance"
+    assert np.all(np.isfinite(d[[0, 2, 3]])), "clean rows should be unaffected"
+
+    with pytest.raises(np.linalg.LinAlgError):
+        geodesic_distance_symSO3_matrix_batch(
+            R1, R2, ops, in_degrees=True, return_average=True
+        )
+
+
+def test_input_not_mutated(sym_ops, sym_group):
+    """best_R2_alt is seeded from R2; make sure it is a copy, not a view."""
+    R1, R2 = random_rotations(6, seed=26), random_rotations(6, seed=27)
+    R2_before = R2.copy()
+    geodesic_distance_symSO3_matrix_batch(
+        R1, R2, sym_ops, in_degrees=True, return_average=True
+    )
+    np.testing.assert_array_equal(
+        R2, R2_before, err_msg=f"[{sym_group}] R2 was mutated in place"
     )
