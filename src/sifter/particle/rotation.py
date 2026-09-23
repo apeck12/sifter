@@ -74,7 +74,7 @@ def euler_to_matrix_batch(eulers: np.ndarray) -> np.ndarray:
     
     Parameters
     ----------
-    eulers: Euler angles in degrees and intrinsic ZYZ, shape (N, 3, 3) 
+    eulers: Euler angles in degrees and intrinsic ZYZ, shape (N, 3) 
     
     Returns
     -------
@@ -95,11 +95,12 @@ def geodesic_distance_SO3_matrix_batch(
     R1: (..., 3, 3) array of rotation matrices
     R2: (..., 3, 3) array of rotation matrices (broadcastable to R1)
     in_degrees: if True, return theta in degrees
-    return_average: if True, return the average Euler angle
+    return_average: if True, also return the geodesic midpoint rotation
 
     Returns
     -------
-    d: (...) array of geodesic distances (radians)
+    d: (...) array of geodesic distances, in degrees unless in_degrees is False
+    avg: (only if return_average) (..., 3, 3) array of midpoint rotation matrices
     """
     R_rel = np.einsum('nji,njk->nik', R1, R2)
     traces = np.trace(R_rel, axis1=1, axis2=2)
@@ -128,14 +129,27 @@ def geodesic_distance_symSO3_matrix_batch(
     R2: (..., 3, 3) array of rotation matrices (broadcastable to R1)
     sym_ops : array (n_sym, 3, 3) rotation matrices
     in_degrees: if True, return theta in degrees
+    return_average: if True, also return the geodesic midpoint rotation
 
     Returns
     -------
-    d: (...) array of geodesic distances 
+    d: (...) array of geodesic distances, in degrees unless in_degrees is False
+    avg: (only if return_average) (..., 3, 3) array of midpoint rotation
+        matrices, built from the symmetry-equivalent of R2 that minimized
+        the distance for each sample
     """
+    R1 = np.asarray(R1)
+    # materialize any broadcasting up front so the per-sample bookkeeping
+    # below always indexes arrays of matching length
+    R2 = np.broadcast_to(np.asarray(R2), R1.shape)
+
     N = R1.shape[0]
     best = np.full(N, np.inf)
-    best_R2_alt = np.empty_like(R2) if return_average else None
+    # seed with R2 itself (the identity-operator choice) rather than
+    # uninitialized memory, so samples that never win a comparison -- an
+    # empty sym_ops, or a NaN making every angle < best False -- fall back
+    # to a real rotation instead of garbage
+    best_R2_alt = R2.copy() if return_average else None
 
     for op in sym_ops:            
         R2_alt = R2 @ op # (N,3,3): R2[n] @ op
@@ -164,8 +178,8 @@ def geodesic_distance_SO3_euler_batch(
     
     Parameters
     ----------
-    e1: (N, 3) array of Euler angles
-    e2: (N, 3) array of Euler angles
+    e1: (N, 3) array of Euler angles, or (3,) for a single orientation
+    e2: (N, 3) array of Euler angles, or (3,) for a single orientation
     in_degrees: if True, return theta in degrees
     sym_ops : optional (n_sym, 3, 3) array of symmetry rotation matrices
     return_average : if True, also return the average rotation
@@ -180,8 +194,8 @@ def geodesic_distance_SO3_euler_batch(
     avg : (only if return_average) average rotation, as matrix (N,3,3)
         or Euler angles (N,3) if average_as_euler
     """
-    R1 = euler_to_matrix_batch(e1)
-    R2 = euler_to_matrix_batch(e2)
+    R1 = euler_to_matrix_batch(np.atleast_2d(e1))
+    R2 = euler_to_matrix_batch(np.atleast_2d(e2))
 
     if sym_ops is None:
         result = geodesic_distance_SO3_matrix_batch(
