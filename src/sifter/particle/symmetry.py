@@ -1,5 +1,7 @@
+import re
 import starfile
 import numpy as np
+from importlib.resources import files
 from scipy.spatial.transform import Rotation
 
 
@@ -61,6 +63,33 @@ def wrap_rot(rot, tol=ROT_WRAP_TOL):
     """
     wrapped = np.mod(rot, 360.0)
     return np.where(wrapped >= 360.0 - tol, 0.0, wrapped)
+
+
+def sym_ops_from_group(sym: str) -> np.ndarray:
+    """
+    Symmetry operators for a named point group, read from the expansion
+    starfiles packaged in sifter.particle.data.
+
+    Parameters
+    ----------
+    sym: point group as named by Relion, e.g. 'C2', 'D7', 'T', 'O', 'I2'
+
+    Returns
+    -------
+    (n_sym, 3, 3) array of symmetry rotation matrices
+    """
+    path = files("sifter.particle.data") / f"expand_{sym}.star"
+    if not path.is_file():
+        available = sorted(
+            re.match(r"expand_(.+)\.star", f.name).group(1)
+            for f in files("sifter.particle.data").glob("expand_*.star")
+        )
+        raise ValueError(
+            f"no symmetry expansion file for '{sym}'; available groups are "
+            f"{available}. Generate a missing one with Relion-5's "
+            f"relion_particle_symmetry_expand and add it to sifter/particle/data."
+        )
+    return generate_sym_ops(str(path))
 
 
 def score_Cn(n):
