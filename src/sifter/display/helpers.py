@@ -43,3 +43,41 @@ def add_export(filepath: str, header: list, row: list):
         if not file_exists:
             writer.writerow(header)
         writer.writerow(row)
+
+
+def plot_reliability_hist2d(picks, title: str = None, ctol: float = None, rtol: float = None):
+    """
+    2D histogram (log color scale) of per-particle coordinate discrepancy
+    against orientation discrepancy, as computed across refinement runs.
+
+    Parameters
+    ----------
+    picks: DataFrame with cerror (Angstrom) and rerror (degrees) columns
+    title: optional figure title
+    ctol, rtol: if given, dashed lines mark the selection thresholds
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LogNorm
+
+    fig, ax = plt.subplots(figsize=(4, 4))
+    H, xedges, yedges = np.histogram2d(picks.rerror.values, picks.cerror.values, bins=100)
+    ax.pcolormesh(yedges, xedges, H, cmap='coolwarm', norm=LogNorm())
+    if ctol is not None:
+        ax.axvline(ctol, color='black', linestyle='--', linewidth=1)
+    if rtol is not None:
+        ax.axhline(rtol, color='black', linestyle='--', linewidth=1)
+
+    ax.set_xlabel("Coordinate discrepancy (Å)", fontsize=12)
+    ax.set_ylabel(r"Orientation discrepancy ($^{\circ}$)", fontsize=12)
+    ax.set_xlim(picks.cerror.values.min(), picks.cerror.values.max())
+    ax.set_ylim(picks.rerror.values.min(), picks.rerror.values.max())
+    if title is not None:
+        ax.set_title(title)
+
+    fig.tight_layout()
+    plt.close(fig)
+    return fig

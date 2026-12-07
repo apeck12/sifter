@@ -19,9 +19,13 @@ def iterrefine():
 @click.option('--tomo_type', type=str, help="Tomogram type")
 @click.option('--voxel_spacing', type=float, help="Tomogram voxel size in Angstrom")
 @click.option('--n_workers', type=int, default=4, help="Number of workers to parallelize extraction over")
+@click.option('--strip_prefix', type=str, default=None,
+              help="Prefix to remove from run names in the starfiles so they match the copick run names "
+                   "(inferred if not given and the names do not match)")
 @click.pass_context
 def display(ctx, refine_stars: list, x: int, y: int, z: int, pixel_size: float, diameter: float,
-            config: str, extract_shape: tuple, tomo_type: str, voxel_spacing: float, n_workers=int):
+            config: str, extract_shape: tuple, tomo_type: str, voxel_spacing: float, n_workers=int,
+            strip_prefix: str = None):
     """
     Display the results of a 2D classification run: both the classes and the
     constituent particles of the selected class(es). Support interactive export
@@ -36,6 +40,7 @@ def display(ctx, refine_stars: list, x: int, y: int, z: int, pixel_size: float, 
     ir3d = IterativeRefine3D(
         glob.glob(refine_stars), x, y, z, pixel_size, diameter,
         config, extract_shape, tomo_type, voxel_spacing, n_workers,
+        strip_prefix=strip_prefix,
     )
     build_app(ir3d).launch(share=True)
     

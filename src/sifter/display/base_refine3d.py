@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import sifter.minislab.stack as stack
 import sifter.approach.refine3d as refine3d
 from sifter.display.helpers import to_pil
-from sifter.dataio.copicker import coords_to_copick
+from sifter.dataio.copicker import coords_to_copick, map_runs_to_copick
 from copick.impl.filesystem import CopickRootFSSpec
 from typing import Optional, Dict, List, Sequence, Union
 
@@ -27,6 +27,7 @@ class IterativeRefine3D:
         pixel_size: float, diameter: float, 
         config: str, extract_shape: np.ndarray,
         tomo_type: str, angpix_tomo: float, n_workers: int=4,
+        strip_prefix: Optional[str] = None,
     ):
         """
         Parameters
@@ -53,14 +54,23 @@ class IterativeRefine3D:
             voxel spacing in copick project for minislab generation
         n_workers: int
             parallelize minislab generation across this many workers
+        strip_prefix: str, optional
+            prefix to remove from the starfile run names so they match the
+            copick run names (e.g. a session name). If None and the names do
+            not match, a common prefix is inferred. Particles in runs absent
+            from the copick project are dropped, since their minislabs
+            cannot be extracted.
         """
         self.picks = refine3d.process_replicates(refine_stars, xdim, ydim, zdim, pixel_size, diameter)
         self.root = CopickRootFSSpec.from_file(config)
         
         copick_names = [run.name for run in self.root.runs]
-        if all([run in copick_names for run in np.unique(self.picks.run.values)]) == False:
-            print("Mismatch in run nomenclature detected, trying to omit session prefix")
-            self.picks.run = [run[9:] for run in self.picks.run.values]
+        self.picks, info = map_runs_to_copick(self.picks, copick_names, strip_prefix=strip_prefix)
+        if info["prefix"] is not None and strip_prefix is None:
+            print(f"Run names did not match the copick project; removed inferred prefix '{info['prefix']}'")
+        if info["n_dropped"]:
+            print(f"Dropped {info['n_dropped']} particles in {len(info['unmatched'])} runs not in the "
+                  f"copick project: {', '.join(info['unmatched'])}")
         
         self.projs = stack.generate(self.picks, config, extract_shape, tomo_type, angpix_tomo, n_workers=n_workers)
         self.thumbnails = [to_pil(self.projs[i]) for i in range(len(self.projs))]
