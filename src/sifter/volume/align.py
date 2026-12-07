@@ -192,19 +192,7 @@ def estimate_safe_batch_size(
 # A single orientation search followed by one full-resolution refinement works
 # only when the correlation peak is broad. The convergence basin of a sharp
 # map is roughly resolution / outer_radius, and a search over N random
-# rotations only covers SO(3) to about 1.75 * (6*pi/N)^(1/3). Measured on
-# the manuscript references:
-#
-#     particle  r_out     basin at full res   basin at 10 A   basin at 20 A
-#     GroEL     146 A           1.7 deg          21.8 deg        >50 deg
-#     50S       122 A           8.0 deg          >50 deg         >50 deg
-#     30S       119 A          34.7 deg          34.7 deg        >50 deg
-#
-# N = 4000 covers to ~17 deg, so for GroEL at full resolution the search is
-# off by an order of magnitude, and no affordable N fixes it -- covering a
-# 1.7 deg basin needs several million orientations. The answer is to search
-# where the basin is wide and then walk the resolution down, refining at each
-# step, so every stage starts well inside the next one's basin.
+# rotations only covers SO(3) to about 1.75 * (6*pi/N)^(1/3). 
 #
 # All functions share the centre convention c = shape/2.0, ZYX voxel units.
 # ===========================================================================
@@ -509,19 +497,7 @@ def apply_rigid_transform(vol, R, t, order=3, inverse=False, upsample=1):
     order: spline order for the interpolation
     inverse: apply the inverse transform instead
     upsample: if > 1, Fourier-interpolate onto a finer grid, rotate there,
-        and come back. Recommended for anything quantitative. Measured on the
-        GroEL reference at 1.5 A/px, for one rotation, as a fraction of the
-        unresampled power:
-
-            shell (frac Nyquist)   order=3   order=5   upsample=2
-            0.40 (real signal)       0.854     0.925        0.945
-            0.70 (empty)             17.7      5.3          1.7
-            0.80 (empty)            51915     17957         3984
-
-        The empty shells matter as much as the signal: a map low-passed at or
-        near Nyquist has no power there, so ratios above 1 are interpolation
-        artifacts being injected. That injected power is uncorrelated with a
-        model and so depresses a map-to-model FSC. Costs factor**3 memory.
+        and come back. Recommended for anything quantitative. 
 
     Returns
     -------
@@ -552,10 +528,7 @@ def apply_rigid_transform(vol, R, t, order=3, inverse=False, upsample=1):
 # For a particle with rotational symmetry the roll about the symmetry axis is
 # the weakest-determined degree of freedom: all of its signal sits in the
 # k = n harmonic of the azimuthal expansion, which is the first thing a
-# downsampled or low-passed search destroys. Measured on GroEL, two of six
-# refinement runs came out rolled by +-25.7 deg -- almost exactly half of the
-# 360/7 = 51.43 deg period, i.e. sitting at the midpoint between two symmetry
-# copies where the correlation surface is flattest.
+# downsampled or low-passed search destroys. 
 #
 # These functions resolve that one angle explicitly, after the axis has been
 # aligned. Two details are easy to get wrong and are handled here:
@@ -571,7 +544,7 @@ def apply_rigid_transform(vol, R, t, order=3, inverse=False, upsample=1):
 #   * An n-fold particle is unchanged by a 360/n roll, so offsets are only
 #     meaningful modulo that. Searching a full turn returns n copies of the
 #     same answer and lets noise pick among them. If the misalignment is
-#     visible by eye it is NOT a symmetry copy and lies inside one asymmetric
+#     visible by eye it is not a symmetry copy and lies inside one asymmetric
 #     unit.
 # ===========================================================================
 
