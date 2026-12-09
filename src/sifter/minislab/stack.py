@@ -1,3 +1,4 @@
+import warnings
 import numpy as np
 from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -128,33 +129,83 @@ def generate(picks, config, extract_shape, tomo_type, angpix_tomo, n_workers=8):
     return stack
 
 
-def normalize(particles: np.ndarray, radius: float = 0.9) -> np.ndarray:
+def normalize(
+    particles: np.ndarray,
+    radius: float = 0.9,
+    subtract_ramp: bool = False,
+    rel_std_floor: float = 1e-5,
+) -> np.ndarray:
     """
-    Normalize a stack on a per-particle basis. The central
-    region inside the supplied fractional radius is masked
-    to compute the per-particle mean and standard deviation.
+    Normalize each particle RELION-style, so that its background
+    has zero mean and unit standard deviation.
+
+    The background is every pixel outside a circle centered on the
+    image. For each particle, the mean and standard deviation of
+    those pixels are computed, then the mean is subtracted from all
+    pixels and the result is divided by the standard deviation. This
+    follows relion_preprocess --norm (normalise() in RELION's
+    src/image.cpp).
 
     Parameters
     ----------
-    particles: np.ndarray
-        particle stack
-    radius: float 
-        boundary for computing standard deviation
+    particles: np.ndarray, shape (n_particles, ny, nx)
+        particle stack with a float dtype; modified in place
+    radius: float
+        radius of the excluded central circle, as a fraction of half
+        the box size. Pixels at r >= radius * (box / 2) form the
+        background. RELION's GUI default (a background diameter of
+        75% of the box) corresponds to radius=0.75.
+    subtract_ramp: bool
+        if True, fit a plane a*x + b*y + c to each particle's background
+        by least squares and subtract it from the whole particle before
+        computing the background statistics. This matches RELION's
+        default; False matches relion_preprocess --no_ramp.
+    rel_std_floor: float
+        a particle is treated as flat if its background standard
+        deviation is at or below rel_std_floor times its dynamic range
+        (max - min of the input particle, before any ramp subtraction).
+        Flat particles are left unnormalized (after any ramp
+        subtraction) and listed in a warning, as RELION does, instead of
+        dividing by ~0. Because the floor is relative, it does not
+        depend on the data's units, and the default of 1e-5 sits above
+        float32 rounding residue (~1e-7 relative).
 
     Returns
     -------
     particles: np.ndarray
-        normalized particle stack
+        the input array, normalized in place
     """
     pshape = particles[0].shape
     y, x = np.indices(pshape)
     center = pshape[1] / 2 - 0.5, pshape[0] / 2 - 0.5
     r = np.sqrt((x - center[0]) ** 2 + (y - center[1]) ** 2)
-    mask = np.broadcast_to(r < np.min(center) * radius, particles.shape).astype(int)
-    particles_masked = np.ma.masked_array(particles, mask=mask)
+    background = r >= np.min(center) * radius
+    if not background.any():
+        raise ValueError(f"radius={radius} leaves no background pixels in a {pshape} box")
 
-    mu_background = np.mean(particles_masked, axis=(1,2)).data
-    sigma_background = np.std(particles_masked, axis=(1,2)).data
-    particles -= mu_background[:,np.newaxis,np.newaxis]
-    particles /= sigma_background[:,np.newaxis,np.newaxis]
+    dynamic_range = particles.max(axis=(1, 2)) - particles.min(axis=(1, 2))
+
+    if subtract_ramp:
+        # least-squares plane a*x + b*y + c fit to each particle's background,
+        # solved for all particles at once; coordinates are centered for conditioning
+        xc, yc = x - center[0], y - center[1]
+        design = np.stack([xc[background], yc[background], np.ones(background.sum())], axis=1)
+        coeffs, *_ = np.linalg.lstsq(design, particles[:, background].T, rcond=None)
+        a, b, c = (coeffs[i][:, np.newaxis, np.newaxis] for i in range(3))
+        particles -= (a * xc + b * yc + c).astype(particles.dtype)
+
+    bg_pixels = particles[:, background]
+    mu_background = bg_pixels.mean(axis=1)
+    sigma_background = bg_pixels.std(axis=1)
+
+    # <= so that constant particles (std = range = 0) are caught
+    flat = sigma_background <= rel_std_floor * dynamic_range
+    if flat.any():
+        warnings.warn(
+            f"{flat.sum()} particle(s) have background std <= {rel_std_floor} x their "
+            f"dynamic range and were not normalized: {np.flatnonzero(flat).tolist()}"
+        )
+    ok = ~flat
+    particles[ok] -= mu_background[ok, np.newaxis, np.newaxis]
+    particles[ok] /= sigma_background[ok, np.newaxis, np.newaxis]
     return particles
