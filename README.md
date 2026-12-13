@@ -12,7 +12,7 @@ cd sifter
 pip install .
 ```
 
-## 2D classification
+## 2D classification of minislabs
 
 This curation strategy involves 2D classification of per-particle projections, or ‘minislabs,’ an approach we previously used to curate the ground truth labels for CZII’s phantom dataset [1]. The `sifter minislabs generate` command generates particle stacks that can be used by Relion’s 2D classification routine, with a wrapper (`py2rely slab class2d`) for running classification also available through py2rely [2]. Inspired by py2rely’s use of gradio for class selection, we have implemented an interactive gradio display as well that allows for inspection of the classes, their constituent particles, and associated class metadata. Selected picks are exported to a copick project. This feature is accessible through `sifter minislabs display`.
 
