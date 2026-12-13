@@ -18,11 +18,7 @@ This curation strategy involves 2D classification of per-particle projections, o
 
 ## Refinement consistency filtering
 
-This curation strategy selects picks that consistently refine to similar poses and positions against a low-resolution template across replicate refinement runs. We found that such self-consistency tends to be diagnostic of pick quality, as described in [2]. The following command:
-```
-sifter select reliable
-```
-selects the high-consistency subsets from the input refinement runs (e.g. from Relion-5) and exports the selected picks to a copick project. The picks can then be exported using py2rely [3] for STA. In the past, we’ve run the refinement replicates at the most binned pixel size used during subsequent STA.
+This curation strategy selects picks that consistently refine to similar poses and positions against a low-resolution template across replicate refinement runs. We found that such self-consistency tends to be diagnostic of pick quality, as described in [2]. The `sifter select reliable` command selects the high-consistency subsets from the input refinement runs (e.g. from Relion-5) and exports the selected picks to a copick project. The picks can then be exported using py2rely [3] for STA. In the past, we’ve run the refinement replicates at the most binned pixel size used during subsequent STA.
 
 ## Additional functions
 
