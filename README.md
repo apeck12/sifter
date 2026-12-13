@@ -25,7 +25,7 @@ This curation strategy selects picks that consistently refine to similar poses a
 For registering volumes (and optionally their particles) to the same reference frame, see `sifter register`.
 
 ## References
-[1] Peck, Yu, and Schwartz et al. (2025) A realistic phantom dataset for benchmarking cryo-ET data annotation. Nature Methods 22, 1819-1823.
-[2] [py2rely documentation] (https://github.com/chanzuckerberg/py2rely/)
+[1] Peck, Yu, and Schwartz et al. (2025) A realistic phantom dataset for benchmarking cryo-ET data annotation. Nature Methods 22, 1819-1823. <br />
+[2] [py2rely documentation](https://github.com/chanzuckerberg/py2rely/) <br />
 [3] Peck et al. (2026) Particle curation based on self-consistency across stochastic refinement runs. bioRxiv.
 
